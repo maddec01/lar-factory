@@ -1,5 +1,5 @@
 import type { BoardData, Item, ModelChoice } from '@lar-factory/shared';
-import { highlightedChoice, repositoryT3Default } from '@lar-factory/shared';
+import { highlightedChoice, repositoryT3Default, t3DefaultDetail } from '@lar-factory/shared';
 
 import { ModelEntries } from './ModelEntries';
 import { useStartStore } from './StartStore';
@@ -21,7 +21,7 @@ export function StartEntries({
     return (
         <ModelEntries
             groups={data.modelChoices}
-            t3Default={repositoryT3Default(data, item.repo)}
+            defaultDetail={t3DefaultDetail(data, repositoryT3Default(data, item.repo))}
             selected={highlightedChoice(data.modelChoices, lastChoice)}
             heading="Start with"
             held={data.capture?.enabled === false ? 'Disabled in sample mode' : undefined}

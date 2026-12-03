@@ -23,6 +23,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, test, vi } from 'vite-plus/test';
 
 import { completeBrief } from '../../test/complete-brief.ts';
+import { LISTED, MANIFEST_ONLY, reportedModelSource } from '../../test/reported-model-source.ts';
 import { createBoardState } from '../board/board-state.ts';
 import { boardSessionAuthority } from '../t3/board-session.ts';
 import { launchThread, type LaunchContext } from '../t3/launch-thread.ts';
@@ -1119,6 +1120,21 @@ test('stopped shaping resumes in one new thread without changing its gate or sta
         'a repeated request identifies the running resumed thread',
     );
     assert.equal(started.length, 1, 'a repeated request never starts another thread');
+});
+
+test("Start accepts a model only T3's provider list has, and refuses one it lacks", async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'lar-start-model-'));
+
+    t.onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+
+    const source = reportedModelSource(dir);
+    const records = await openRecords();
+    const work = records.create({ title: 'Work', repository: WEB, kind: 'feature', status: 'Queued' });
+    const { commands } = recordedCommands(records, { deps: { offerModelChoices: source.offerModelChoices } });
+
+    source.readCodex();
+    assert.equal((await commands.start(work.workId, MANIFEST_ONLY)).status, 422);
+    assert.equal((await commands.start(work.workId, LISTED)).status, 200);
 });
 
 test('combined requests share a transition and exclude Start while the provider is pending', async () => {

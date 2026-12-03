@@ -160,8 +160,8 @@
             "name": "Claude · Personal",
             "models": [
                 {
-                    "slug": "claude-opus-5-5[1m]",
-                    "label": "Claude Opus 5.5 · 1M context",
+                    "slug": "claude-opus-5-5",
+                    "label": "Opus 5.5",
                     "efforts": [
                         { "value": "low", "label": "Low" },
                         { "value": "medium", "label": "Medium" },
@@ -170,7 +170,25 @@
                 },
                 {
                     "slug": "claude-sonnet-5-5",
-                    "label": "Claude Sonnet 5.5",
+                    "label": "Sonnet 5.5",
+                    "efforts": [
+                        { "value": "low", "label": "Low" },
+                        { "value": "medium", "label": "Medium" },
+                        { "value": "high", "label": "High" }
+                    ]
+                },
+                {
+                    "slug": "claude-haiku-5-5",
+                    "label": "Haiku 5.5",
+                    "efforts": [
+                        { "value": "low", "label": "Low" },
+                        { "value": "medium", "label": "Medium" },
+                        { "value": "high", "label": "High" }
+                    ]
+                },
+                {
+                    "slug": "claude-opus-5-5[1m]",
+                    "label": "Opus 5.5 · 1M context",
                     "efforts": [
                         { "value": "low", "label": "Low" },
                         { "value": "medium", "label": "Medium" },
@@ -184,8 +202,17 @@
             "name": "Codex · Personal",
             "models": [
                 {
+                    "slug": "gpt-6.2-sol",
+                    "label": "6.2 Sol",
+                    "efforts": [
+                        { "value": "low", "label": "Low" },
+                        { "value": "medium", "label": "Medium" },
+                        { "value": "high", "label": "High" }
+                    ]
+                },
+                {
                     "slug": "gpt-6.1-sol",
-                    "label": "GPT-6.1 Sol",
+                    "label": "6.1 Sol",
                     "efforts": [
                         { "value": "low", "label": "Low" },
                         { "value": "medium", "label": "Medium" },
@@ -194,12 +221,30 @@
                 },
                 {
                     "slug": "gpt-6-astra",
-                    "label": "GPT-6 Astra",
+                    "label": "6 Astra",
                     "efforts": [
                         { "value": "low", "label": "Low" },
                         { "value": "medium", "label": "Medium" },
                         { "value": "high", "label": "High" }
                     ]
+                }
+            ]
+        },
+        {
+            "instanceId": "antigravity",
+            "name": "Antigravity · Default",
+            "models": [
+                {
+                    "slug": "gemini-4-neon",
+                    "label": "4 Neon"
+                },
+                {
+                    "slug": "gemini-pro-orchestrator-neon",
+                    "label": "Orchestrator (Neon)"
+                },
+                {
+                    "slug": "claude-opus-5-5",
+                    "label": "Opus 5.5"
                 }
             ]
         }

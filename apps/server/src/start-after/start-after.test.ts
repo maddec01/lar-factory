@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'vite-plus/test';
 
+import { LISTED, MANIFEST_ONLY, reportedModelSource } from '../../test/reported-model-source.ts';
 import { createBoardState } from '../board/board-state.ts';
 import { recordItems } from '../items/record-items.ts';
 import { armedWorkGone, createStartAfter } from './start-after.ts';
@@ -73,6 +74,7 @@ for (const { kind, start, finish } of BLOCKERS) {
         const deps = {
             file: join(dir, 'armed.json'),
             offerModelChoices: () => [],
+            modelsPending: () => false,
             gone: () => false,
             commands: {
                 start: async (...args: unknown[]) => {
@@ -118,6 +120,7 @@ test('an armed start whose item the board does not show stays armed until the re
             board,
             file,
             offerModelChoices: () => [],
+            modelsPending: () => false,
             gone: armedWorkGone(records, () => list()),
             commands: {
                 start: async () => ({ status: 200, body: { error: null } }),
@@ -181,6 +184,7 @@ test('Start after retains authorization across a capacity hold and launches once
         file: join(dir, 'armed.json'),
         gone: () => false,
         offerModelChoices: () => [],
+        modelsPending: () => false,
         commands: {
             start: async () => {
                 throw Error('A build must use Start build.');
@@ -206,4 +210,56 @@ test('Start after retains authorization across a capacity hold and launches once
     await startAfter.startUnblocked();
     assert.equal(attempts, 2);
     assert.equal(board.snapshot().armed?.[build.workId], undefined);
+});
+
+test("an armed start waits while T3 hasn't listed its instance's models, then starts", async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'start-after-models-'));
+    const records = await openWorkRecords(join(dir, 'work.db'));
+
+    t.onTestFinished(() => {
+        records.close();
+        rmSync(dir, { recursive: true, force: true });
+    });
+
+    const source = reportedModelSource(dir);
+    const work = records.create({ title: 'Waiting', repository: REPO, kind: 'build', status: 'Ready' });
+    const other = records.create({ title: 'Blocked', repository: REPO, kind: 'build', status: 'Ready' });
+
+    records.addBlocker(other.workId, at(records, other.workId), work.workId);
+
+    const file = join(dir, 'armed.json');
+    const started: unknown[] = [];
+
+    writeFileSync(file, JSON.stringify({ [work.workId]: { model: LISTED } }));
+
+    const board = createBoardState({ items: recordItems(records, [], [REPO]), repos: [] } as unknown as BoardData);
+    const startAfter = createStartAfter({
+        board,
+        file,
+        gone: () => false,
+        offerModelChoices: source.offerModelChoices,
+        modelsPending: source.modelsPending,
+        commands: {
+            start: async () => ({ status: 200, body: { error: null } }),
+            startBuild: async (_id, model) => {
+                started.push(model);
+
+                return { status: 200, body: { error: null } };
+            },
+        },
+    });
+
+    await startAfter.startUnblocked();
+    source.readWithoutCodex();
+    await startAfter.startUnblocked();
+    assert.deepEqual(board.snapshot().armed, { [work.workId]: { model: LISTED } });
+    assert.deepEqual(board.snapshot().armedErrors, {});
+    assert.deepEqual(started, []);
+
+    source.readCodex();
+    assert.equal(startAfter.arm(other.workId, LISTED).status, 200);
+    assert.equal(startAfter.arm(other.workId, MANIFEST_ONLY).status, 422);
+    await startAfter.startUnblocked();
+    assert.deepEqual(started, [LISTED]);
+    assert.equal(board.snapshot().armed?.[work.workId], undefined);
 });

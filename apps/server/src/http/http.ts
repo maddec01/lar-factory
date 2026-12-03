@@ -14,7 +14,6 @@ import {
     type TrackerLabel,
     type SetupDetection,
 } from '@lar-factory/shared';
-import type { FactoryModelGroup } from '@lar-factory/shared/factory-settings';
 import { discoverVocabulary } from '@lar-factory/shared/publication-settings';
 // The board's HTTP side: serves the page and the board data on this machine only,
 // streams changes over /api/events, and routes the page's writes to the item commands.
@@ -44,7 +43,6 @@ import type { ProjectImage } from '../t3/project-icons.ts';
 
 export interface HttpDeps {
     factorySettings?: ReturnType<typeof factorySettingsService>;
-    settingsModels?: () => Promise<FactoryModelGroup[]>;
     board: BoardState;
     commands: ItemCommands;
     capture: Capture;
@@ -212,7 +210,6 @@ const RESEND_AFTER_WRITE_MS = 2_000;
 
 export function createBoardServer({
     factorySettings,
-    settingsModels,
     board,
     commands,
     capture,
@@ -1251,7 +1248,7 @@ export function createBoardServer({
         if (path === '/api/factory-settings') {
             if (!factorySettings) return json(res, 503, { error: 'Settings are unavailable.' });
 
-            return json(res, 200, factorySettings.read((await settingsModels?.()) ?? board.snapshot().modelChoices));
+            return json(res, 200, factorySettings.read(board.snapshot().modelChoices));
         }
 
         if (path === '/api/onboarding/projects') return projectsRequest(res);

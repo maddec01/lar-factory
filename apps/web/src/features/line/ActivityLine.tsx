@@ -43,16 +43,19 @@ function LiveAge({ at }: { at: string }) {
 
 /** The agents at work and what each does. `details` adds each one's model and action age. */
 function AgentList({ agents, details = false }: { agents: ThreadAgent[]; details?: boolean }) {
-    const groups = useBoardStore((state) => state.data.modelChoices);
+    const modelChoices = useBoardStore((state) => state.data.modelChoices);
+    const modelNames = useBoardStore((state) => state.data.modelNames);
 
     return (
         <DesignAgentList>
-            {agents.map(({ title, model, action, actionDetail, actionAt }, index) => (
+            {agents.map(({ title, model, instanceId, action, actionDetail, actionAt }, index) => (
                 <AgentRow
                     key={index}
                     // One agent leads with what it does: its thread's name says nothing a reader needs.
                     title={agents.length === 1 && action ? action : [title, action].filter(Boolean).join(' · ')}
-                    model={details && model ? modelDisplayName(groups, model) : undefined}
+                    model={
+                        details && model ? modelDisplayName({ modelChoices, modelNames }, model, instanceId) : undefined
+                    }
                     age={details && actionAt ? <LiveAge at={actionAt} /> : undefined}
                     action={details ? undefined : actionDetail}
                     state={action === 'Waiting for your answer' ? 'waiting' : 'working'}

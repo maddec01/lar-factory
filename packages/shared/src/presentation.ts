@@ -6,7 +6,6 @@ import {
     type Blocker,
     openBlockers,
     type DependencyHold,
-    type ModelGroup,
     type ModelSelection,
     type BoardData,
     isOnboarding,
@@ -113,12 +112,27 @@ export function dependencyNotice(d: DependencyHold): string | null {
         : null;
 }
 
-/** T3's offered model label, with the same readable fallback for a model no longer offered. */
-export function modelDisplayName(groups: readonly ModelGroup[], slug: string): string {
-    const offered = groups.flatMap((group) => group.models).find((model) => model.slug === slug);
+type NamedModels = Pick<BoardData, 'modelChoices' | 'modelNames'>;
+
+/**
+ * The model's short name on its instance, or on any when the instance isn't known, with a context variant's suffix; a
+ * readable form of the slug when T3 reports no such model.
+ */
+export function modelDisplayName(
+    { modelChoices, modelNames = [] }: NamedModels,
+    slug: string,
+    instanceId?: string,
+): string {
+    const named = [...modelChoices, ...modelNames]
+        .filter((group) => instanceId === undefined || group.instanceId === instanceId)
+        .flatMap((group) => group.models);
+    const label = (wanted: string) => named.find((model) => model.slug === wanted)?.label;
+    const [, base, context] = /^(.+)\[(\d+[mk])\]$/i.exec(slug) ?? [];
+    const variant = base && label(base);
 
     return (
-        offered?.label ??
+        label(slug) ??
+        (variant ? `${variant} · ${context!.toUpperCase()} context` : undefined) ??
         slug
             .replace(/[-_]/g, ' ')
             .replace(/\b\w/g, (c) => c.toUpperCase())
@@ -132,14 +146,11 @@ export function modelDisplayName(groups: readonly ModelGroup[], slug: string): s
  * option for a value equal to the model's default, so T3 then uses that default, such as medium on Opus 5.5. The board
  * can't read it, so the line names the model alone. No effort here never means low.
  */
-export function t3DefaultDetail(
-    groups: readonly ModelGroup[],
-    selection: ModelSelection | undefined,
-): string | undefined {
+export function t3DefaultDetail(data: NamedModels, selection: ModelSelection | undefined): string | undefined {
     if (!selection) return undefined;
 
-    const group = groups.find((g) => g.instanceId === selection.instanceId);
-    const model = group?.models.find((m) => m.slug === selection.model)?.label ?? selection.model;
+    const group = data.modelChoices.find((g) => g.instanceId === selection.instanceId);
+    const model = modelDisplayName(data, selection.model, selection.instanceId);
     const effort = selection.options?.find((o) => o.id === 'effort' || o.id === 'reasoningEffort')?.value;
     const name = `${group?.name ?? selection.instanceId} ${model}`;
 

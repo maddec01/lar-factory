@@ -7,6 +7,8 @@ import { ownerThreads } from './thread-domain.ts';
 export interface ThreadAgent {
     title: string;
     model?: string;
+    /** The provider instance it runs on, when T3 records it. */
+    instanceId?: string;
     /** The agent's newest action; absent until it takes one. */
     action?: string;
     /** Original command or tool title, available on demand. */

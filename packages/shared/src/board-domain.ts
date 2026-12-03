@@ -5,7 +5,7 @@ import type { RepositorySetup, OnboardingRepository, ProjectIcon } from './model
 import type { ToolChecks, ToolProgress } from './model-tools.ts';
 import { isLiveThread, type StartedThread, type StartPurpose, type StartProgress } from './thread-domain.ts';
 
-/** A model Start offers: T3's name for it, else its slug. */
+/** A model Start offers, labelled with T3's short name for it or the name the user gave it. */
 export interface ModelOption {
     slug: string;
     label: string;
@@ -18,6 +18,12 @@ export interface ModelGroup {
     instanceId: string;
     name: string;
     models: ModelOption[];
+}
+
+/** What an instance's models are called, offered or not, including their aliases. */
+export interface ModelNames {
+    instanceId: string;
+    models: Pick<ModelOption, 'slug' | 'label'>[];
 }
 
 /** The provider instance and model a new thread runs on; none leaves it to T3 ("Project default in T3"). */
@@ -155,6 +161,8 @@ export interface BoardData {
     firstRead: FirstRead;
     /** The model choices Start offers besides "Project default in T3"; empty when T3's settings or model list can't be read. */
     modelChoices: ModelGroup[];
+    /** The models the board can name besides those Start offers. */
+    modelNames?: ModelNames[];
     /** Each repository's effective Project default in T3, for the Project default in T3 entry; a repository whose default can't be read has none. Absent in sample mode. */
     t3Defaults?: Record<string, ModelSelection>;
     /** Build threads this board run started, by hand or through Start after, by item id; kept apart from `started`'s refining threads. */

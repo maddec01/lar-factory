@@ -32,6 +32,8 @@ export interface StartAfterDeps {
     commands: Pick<ItemCommands, 'start' | 'startBuild'>;
     /** Reads the model choices T3 offers now into the board data. */
     offerModelChoices: () => ModelGroup[];
+    /** Whether T3 has yet to report the enabled instance's models. */
+    modelsPending: (instanceId: string) => boolean;
     /** The file armed starts live in; null in sample mode, which keeps none. */
     file: string | null;
     /** Whether an armed item the board doesn't show has nothing left to start, as `armedWorkGone` answers. */
@@ -86,6 +88,7 @@ export function createStartAfter({
     records,
     commands,
     offerModelChoices,
+    modelsPending,
     file,
     gone,
 }: StartAfterDeps): StartAfter {
@@ -114,6 +117,10 @@ export function createStartAfter({
 
         return null;
     }
+
+    /** Whether the start's model isn't offered only because T3 hasn't reported its instance's models yet. */
+    const awaitsModel = ({ model }: ArmedStart) =>
+        !!model && !findModelChoice(offerModelChoices(), model) && modelsPending(model.instanceId);
 
     /** Runs an authorized start, retaining holds and disarming successes or failures. */
     async function startNow(item: Item, { model }: ArmedStart): Promise<void> {
@@ -255,7 +262,8 @@ export function createStartAfter({
                 return starting.has(item.id) ||
                     isOpen(item) ||
                     isOnboarding(board.snapshot(), item.repo) ||
-                    startHold(board.snapshot(), item.repo)
+                    startHold(board.snapshot(), item.repo) ||
+                    awaitsModel(entry)
                     ? []
                     : [startNow(item, entry)];
             });

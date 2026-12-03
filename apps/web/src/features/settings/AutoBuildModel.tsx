@@ -22,7 +22,7 @@ function modelLabel(groups: ModelGroup[], selected: ModelChoice | undefined): st
     return model ? `${group!.name} ${model.label}` : `${selected.instanceId} ${selected.model} (not offered)`;
 }
 
-type AutoBuildData = Pick<BoardData, 'repos' | 'autoBuild' | 'modelChoices' | 't3Defaults'>;
+type AutoBuildData = Pick<BoardData, 'repos' | 'autoBuild' | 'modelChoices' | 'modelNames' | 't3Defaults'>;
 
 /** Each repository's default model, once the board has read the setting and T3's defaults, which it never does in sample mode. */
 function RepositoryDefaults({ data }: { data: AutoBuildData }) {
@@ -34,7 +34,7 @@ function RepositoryDefaults({ data }: { data: AutoBuildData }) {
             rows={data.repos.map(({ repo }) => ({
                 key: repo,
                 name: shownRepo(repo),
-                value: t3DefaultDetail(data.modelChoices, repositoryT3Default(data, repo)) ?? 'Default model unknown',
+                value: t3DefaultDetail(data, repositoryT3Default(data, repo)) ?? 'Default model unknown',
             }))}
         />
     );

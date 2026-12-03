@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, test, vi } from 'vite-plus/test';
 
+import { LISTED, MANIFEST_ONLY, reportedModelSource } from '../../test/reported-model-source.ts';
 import { createBoardState, type BoardState } from '../board/board-state.ts';
 import type { Reply } from '../items/item-commands.ts';
 import { recordItems } from '../items/record-items.ts';
@@ -63,7 +64,8 @@ interface SetUp {
     answers: Map<string, Reply>;
     auto: AutoBuildState;
     limit: number;
-    choices: ModelGroup[];
+    offerModelChoices: () => ModelGroup[];
+    modelsPending: (instanceId: string) => boolean;
     /** The clock Auto-build reads. */
     clock: number;
     reread(): void;
@@ -95,7 +97,8 @@ async function setUp(shared?: { dir: string; records: WorkRecords }): Promise<Se
         answers: new Map(),
         auto: { on: true },
         limit: 10,
-        choices: OFFERED,
+        offerModelChoices: () => OFFERED,
+        modelsPending: () => false,
         clock: 0,
         reread: () => board.applyRead(recordItems(records, [], [REPO, OTHER]), board.revision(), (items) => items),
         pass: () => autoBuild.pass(),
@@ -108,7 +111,8 @@ async function setUp(shared?: { dir: string; records: WorkRecords }): Promise<Se
         now: () => s.clock,
         setting: () => s.auto,
         limit: () => s.limit,
-        offerModelChoices: () => s.choices,
+        offerModelChoices: () => s.offerModelChoices(),
+        modelsPending: (instanceId) => s.modelsPending(instanceId),
         commands: {
             async startBuild(itemId, model, quiet, source) {
                 assert.equal(quiet, true);
@@ -400,4 +404,29 @@ test('successful access recheck ends a cached access hold before its retry delay
     assert.equal(pass(s)!.hold, undefined);
     assert.equal(s.records.read(id).status, 'In progress');
     await s.stop();
+});
+
+test("Auto-build holds a saved model until T3 lists its instance's models, then starts a listed one and reports a missing one gone", async () => {
+    const s = await setUp();
+    const source = reportedModelSource(s.dir);
+    const held = async () => {
+        await s.pass();
+
+        return pass(s)?.hold;
+    };
+
+    Object.assign(s, { offerModelChoices: source.offerModelChoices, modelsPending: source.modelsPending });
+    ready(s.records, 'A');
+    s.reread();
+    s.auto = { on: true, model: LISTED };
+    assert.match((await held())!, /can't read/);
+    source.readWithoutCodex();
+    assert.match((await held())!, /can't read/, 'a good read that omits the instance');
+    source.readCodex();
+    s.auto = { on: true, model: MANIFEST_ONLY };
+    assert.match((await held())!, /isn't offered now/);
+    assert.deepEqual(s.started, []);
+    s.auto = { on: true, model: LISTED };
+    assert.equal(await held(), undefined);
+    assert.equal(s.started.length, 1);
 });

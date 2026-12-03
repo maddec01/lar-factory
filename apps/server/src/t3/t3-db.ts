@@ -312,6 +312,7 @@ function activityStatement(db: DatabaseSync, query: string): StatementSync {
 // subagents have no runs of their own, and a child task's outlive the run that started it.
 const WORKING_AGENTS = `
 SELECT s.child_thread_id AS child, json_extract(s.payload_json, '$.title') AS title, json_extract(s.payload_json, '$.model') AS model,
+  json_extract(s.payload_json, '$.providerInstanceId') AS instanceId,
   s.started_at AS startedAt, (SELECT r.status IN ${LIVE_RUN} FROM orchestration_v2_projection_runs r WHERE r.run_id = s.run_id) AS runLive,
   (SELECT max(r.status IN ${LIVE_RUN}) FROM orchestration_v2_projection_runs r WHERE r.thread_id = s.child_thread_id) AS childRunLive
 FROM orchestration_v2_projection_subagents s
@@ -323,6 +324,7 @@ export interface ActivityAgentRow {
     child: string;
     title: string | null;
     model: string | null;
+    instanceId: string | null;
     startedAt: string | null;
     runLive: number | null;
     childRunLive: number | null;

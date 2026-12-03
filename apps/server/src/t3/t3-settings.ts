@@ -26,9 +26,14 @@ export function t3SettingsPath(env: NodeJS.ProcessEnv = process.env): string {
     return env.T3_SETTINGS || `${userdata(env)}/settings.json`;
 }
 
-/** T3's model list: `T3_MODEL_MANIFEST`, or `model-manifest.json` beside T3's settings. */
+/** T3's cached model manifest: `T3_MODEL_MANIFEST`, or `model-manifest.json` beside T3's settings. */
 export function modelManifestPath(env: NodeJS.ProcessEnv = process.env): string {
     return env.T3_MODEL_MANIFEST || join(dirname(t3SettingsPath(env)), 'model-manifest.json');
+}
+
+/** T3's client settings, which hold the models the user hid: `T3_CLIENT_SETTINGS`, or `client-settings.json` beside T3's settings. */
+export function clientSettingsPath(env: NodeJS.ProcessEnv = process.env): string {
+    return env.T3_CLIENT_SETTINGS || join(dirname(t3SettingsPath(env)), 'client-settings.json');
 }
 
 /** T3's cached price table: `T3_USAGE_RATES`, or `usage-model-rates.json` beside T3's database, in T3's state dir. */

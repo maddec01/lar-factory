@@ -92,23 +92,29 @@ import { loopTrace, nextTurn } from './startup/loop-trace.ts';
 import type { StatsSources } from './stats/item-stats.ts';
 import { createShownStats } from './stats/shown-stats.ts';
 import { createActivityDatabase } from './t3/activity-database.ts';
+import { readServerConfig } from './t3/execution-capabilities.ts';
 import {
     protocolActivityFamilies,
     protocolAwaitingFirstShell,
     protocolItemThreads,
     threadCleanupState,
 } from './t3/item-execution.ts';
-import { loadModelChoices } from './t3/model-choices.ts';
+import { awaitsModels, loadModelChoices, type ModelSources } from './t3/model-choices.ts';
 import { createProjectIcons, type ProjectImage } from './t3/project-icons.ts';
 import { createProjectRefresh } from './t3/project-refresh.ts';
 import { setReadSessions } from './t3/read-session.ts';
-import { reconnectRepositoryProjects, reauthorizeRepositoryProjects } from './t3/repository-project-discovery.ts';
+import { createReportedModels } from './t3/reported-models.ts';
+import {
+    reconnectRepositoryProjects,
+    reauthorizeRepositoryProjects,
+    repositoryProjectAccess,
+} from './t3/repository-project-discovery.ts';
 import { anyOnAzureDevOps } from './t3/repository-project.ts';
 import { sampleT3Session } from './t3/sample-t3-session.ts';
-import { readSettingsModels } from './t3/settings-models.ts';
 import type { T3Reads } from './t3/t3-reads.ts';
 import {
     environmentIdPath,
+    clientSettingsPath,
     modelManifestPath,
     readEnvironmentId,
     statsDbPath,
@@ -310,6 +316,16 @@ const statsSources: StatsSources = {
 const activityDatabase = createActivityDatabase(statsSources.db);
 const discoverThreadOwners = createThreadOwnerDiscovery(statsSources.db);
 const modelManifest = modelManifestPath();
+const clientSettings = clientSettingsPath();
+/** The models T3 reports, read in the background. */
+const reportedModels = createReportedModels({
+    read: readServerConfig,
+    available: () => !fixture && !!repositoryProjectAccess(),
+    changed: () => {
+        offerModelChoices();
+        board.push();
+    },
+});
 const environmentIdFile = environmentIdPath();
 // Each read publishes the repositories once their configs load, so Add item offers them while the items still load.
 const items = onboardedSources(async () => {
@@ -989,15 +1005,28 @@ async function syncPrStats(items: Item[]): Promise<void> {
 
 /** Reads the model choices T3 offers now into the board data. */
 function offerModelChoices(): ModelGroup[] {
-    const groups =
-        fixture && board.snapshot().modelChoices.length
-            ? board.snapshot().modelChoices
-            : loadModelChoices(statsSources.settings, modelManifest);
+    const { modelChoices, modelNames = [] } = board.snapshot();
+    const { groups, names } =
+        fixture && modelChoices.length ? { groups: modelChoices, names: modelNames } : loadModelChoices(modelSources());
 
     modelsUnavailable(!groups.length);
-    board.update({ modelChoices: groups });
+    board.update({ modelChoices: groups, modelNames: names });
 
     return groups;
+}
+
+function modelSources(): ModelSources {
+    return {
+        settings: statsSources.settings,
+        manifest: modelManifest,
+        clientSettings,
+        reported: reportedModels.list(),
+    };
+}
+
+/** Whether T3 has yet to report the enabled instance's models, so a model missing there may still be offered. */
+function modelsPending(instanceId: string): boolean {
+    return awaitsModels(modelSources(), instanceId);
 }
 
 /** Logs where each tool is, or why it's missing, when that changes. */
@@ -1476,6 +1505,7 @@ const startAfter = createStartAfter({
     records,
     commands,
     offerModelChoices,
+    modelsPending,
     gone: armedWorkGone(records, readRepositoryList),
     file: fixture ? null : join(boardDataDir(), 'armed-starts.json'),
 });
@@ -1485,11 +1515,15 @@ const autoBuildRun = createAutoBuild({
     records,
     commands,
     offerModelChoices,
+    modelsPending,
     setting: () => autoBuild.state(),
     limit: () => limitNumber(buildLimit.state()),
 });
 // Sample mode asks T3 for nothing, so its boards show toned initials, unless it reads T3.
-const refreshProjects = createProjectRefresh(board, onboarded, offerModelChoices);
+const refreshProjects = createProjectRefresh(board, onboarded, () => {
+    void reportedModels.refresh();
+    offerModelChoices();
+});
 const projectIcons = fixture && !sampleT3 ? null : createProjectIcons(board);
 
 /** `BOARD_SAMPLE_ICON_DIR` gives the sample board its projects' images, as `<projectId>.svg` or `.png` in that folder,
@@ -1525,8 +1559,6 @@ if (sample && process.env.BOARD_SAMPLE_SCENARIOS)
 
 const { server, endStreams } = createBoardServer({
     factorySettings: factorySettingsService(),
-    settingsModels: () =>
-        fixture ? Promise.resolve(board.snapshot().modelChoices) : readSettingsModels(board.snapshot().modelChoices),
     board,
     commands,
     capture: adding,

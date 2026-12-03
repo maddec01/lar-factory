@@ -41,6 +41,10 @@ export const reconcileGroupWaits = (item: Item, all: readonly Item[] = []): bool
             owner.threads.some((thread) => thread.observedAt || isLiveThread(thread) || thread.hasRunningChildren),
     );
 
+/** Whether a wait or its action asks the user to approve the item's own brief. */
+export const asksBriefApproval = (label: string | undefined): boolean =>
+    label === 'Approve brief' || label === 'Approve as is';
+
 /** The desk names the human wait independently of the recorded workflow stage. */
 export function deskWait(item: Item, unavailable = false, all: readonly Item[] = []) {
     // A completed build can keep an optional pick, even if its last thread or gate still carries an old wait.
@@ -80,8 +84,11 @@ export function deskWait(item: Item, unavailable = false, all: readonly Item[] =
     const parent = all.find((candidate) => candidate.id === item.parentId);
     const inBatch = parent && pendingBriefBatch(parent, all).some((part) => part.id === item.id);
 
-    if (item.briefApproval && !inBatch)
-        return { label: 'Approve brief', action: { kind: 'details' as const, label: 'Approve brief' } };
+    if (item.briefApproval && !inBatch) {
+        const label = item.approveAsIs ? 'Approve as is' : 'Approve brief';
+
+        return { label, action: { kind: 'details' as const, label } };
+    }
 
     if (dueUserReleaseStep(item, all))
         return { label: 'Release step', action: { kind: 'details' as const, label: 'Mark release step done' } };

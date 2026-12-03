@@ -38,6 +38,7 @@ export * from './sample-clock.ts';
 export * from './pr-merge.ts';
 
 export {
+    asksBriefApproval,
     asksOnlyBriefApproval,
     BRIEF_APPROVAL_REASON,
     dependencyProofs,

@@ -63,9 +63,14 @@ export function ConceptBuild({
     if (!item.conceptBuild) return null;
 
     const progress = conceptBuildProgress(item, data);
-    // A part that can start by itself while the run is held: Ready, nothing blocking it.
+    // A part that can start by itself while the run is held: Ready, its brief approved, nothing blocking it.
     const readyPart = data.items.find(
-        (part) => part.parentId === item.id && part.status === 'Ready' && !part.setAside && !openBlockers(part).length,
+        (part) =>
+            part.parentId === item.id &&
+            part.status === 'Ready' &&
+            !part.briefApproval &&
+            !part.setAside &&
+            !openBlockers(part).length,
     );
     const running = item.conceptBuild.run?.state === 'running';
     const paused = item.conceptBuild.run?.state === 'paused';

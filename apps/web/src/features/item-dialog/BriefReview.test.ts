@@ -353,7 +353,9 @@ test('Approve as is is the one filled action and has no Request changes', async 
     await push(boardOf(changed));
     expect($('[data-brief-changes]')).toBeNull();
 
+    expect(text(dialog.querySelector('[data-item-summary] [title="Recorded stage: Ready"]'))).toBe('Approve as is');
     expect(filled(dialog)).toEqual(['Approve as is']);
+    expect(buttons(dialog, 'Approve as is')).toHaveLength(1);
     expect(buttons(dialog, 'Request changes')).toHaveLength(0);
     await settle(() => buttons(dialog, 'Approve as is')[0]!.click());
     expect(posted()).toContainEqual([
@@ -673,6 +675,38 @@ test('a renewed consumer approval shows the changed passage beside its complete 
     expect(text(dialog)).toContain('Now');
     expect(text(dialog)).toContain('Use the new label contract.');
     expect(buttons(dialog, 'Approve brief')[0]!.disabled).toBe(false);
+});
+
+test('a part that offers Approve as is keeps it off the group dialog body', async () => {
+    const parent: Item = { ...unbuilt, id: 'group', kind: 'concept', status: 'Shaping' };
+
+    parent.conceptBuild = { run: null, holds: [{ workId: 'reviewing', reason: 'Brief under review' }], members: [] };
+
+    const part: Item = {
+        ...unbuilt,
+        id: 'part',
+        kind: 'build',
+        status: 'Ready',
+        parentId: 'group',
+        approved: true,
+        approveAsIs: true,
+    };
+
+    delete parent.briefApproval;
+
+    // A part under review keeps the group's approvals apart.
+    const reviewing: Item = { ...part, id: 'reviewing', title: 'Reviewing', status: 'Shaping', briefReviewing: true };
+
+    delete reviewing.approveAsIs;
+    delete reviewing.briefApproval;
+    answerReads(boardOf(parent, part, reviewing), 'The brief.', () => ({ approval }));
+    await mountPage(boardOf(parent, part, reviewing));
+
+    const body = (await openItem('group')).querySelector('[data-item-body]')!;
+
+    expect(text(body.querySelector('[data-item="part"]'))).toContain('Approve as is');
+    expect(body.querySelector('[data-concept-build-held]')).not.toBeNull();
+    expect([...body.querySelectorAll('button')].map(text)).not.toContain('Approve as is');
 });
 
 test.each([

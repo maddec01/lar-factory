@@ -9,6 +9,7 @@ import {
     buildsAtWork,
     limitNumber,
     groupState,
+    asksBriefApproval,
     humanWait,
     needsAnswer,
     activityLost,
@@ -210,7 +211,7 @@ export function itemState(item: Item, inputs: ItemStateInputs): ItemState {
         : (human?.label ?? readiness?.word ?? (prMerged ? MERGED : statusWord));
     const said = execution && execution !== 'starting' && execution !== 'unavailable' ? execution : undefined;
     const wait =
-        !inputs.starting && (!atWork || human?.label === 'Approve brief' || human?.label === 'Approve briefs')
+        !inputs.starting && (!atWork || asksBriefApproval(human?.label) || human?.label === 'Approve briefs')
             ? human?.label
             : undefined;
     const group = groupState(

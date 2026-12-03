@@ -1,4 +1,4 @@
-import { deskWait, type BoardData, type Item } from '@lar-factory/shared';
+import { asksBriefApproval, deskWait, type BoardData, type Item } from '@lar-factory/shared';
 import { Button, Inline } from '@lar-works/design-system';
 
 import { StartAgain } from './NeedsYou';
@@ -34,8 +34,8 @@ function WaitAction({ item, data, inDialog }: WaitProps) {
     const kindOf = useButtonKind();
     const { action } = wait;
 
-    // Opening the part, as its row does, is all its Approve brief would do.
-    if (!action || (inDialog && action.kind === 'details' && action.label === 'Approve brief')) return null;
+    // Opening the part, as its row does, is all its approval would do.
+    if (!action || (inDialog && action.kind === 'details' && asksBriefApproval(action.label))) return null;
 
     if (action?.kind === 'pr-feedback') return <PrFeedback item={item} data={data} />;
 

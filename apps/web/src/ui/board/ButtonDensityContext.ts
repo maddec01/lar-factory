@@ -8,3 +8,6 @@ import type { ButtonDensity } from './ButtonKinds';
 export const DensityContext = createContext<ButtonDensity>('sm');
 
 export const TintContext = createContext(false);
+
+/** Whether another action is the area's Main, so the rest keep their outline. */
+export const OutlineContext = createContext(false);

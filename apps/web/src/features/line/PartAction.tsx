@@ -10,14 +10,24 @@ import { HumanWaitAction, OpenThread, useActivityUnavailable, useShownStatus } f
 
 /** A part's one action: nothing once it's done; where to answer while it waits on you; its Start (or Start after what
  *  holds it) while it's Ready or Queued; else its thread, when it has one. */
-export function PartAction({ part, data }: { part: Part; data: BoardData }) {
+export function PartAction({
+    part,
+    data,
+    inDialog = false,
+}: {
+    part: Part;
+    data: BoardData;
+    /** On a row in its concept's dialog, whose footer alone approves briefs. */
+    inDialog?: boolean;
+}) {
     const { item } = part;
     const unavailable = useActivityUnavailable();
     const { working } = useShownStatus(item);
 
     if (isDone(item)) return null;
 
-    if (humanWait(item, unavailable, data.items)) return <HumanWaitAction item={item} data={data} />;
+    if (humanWait(item, unavailable, data.items))
+        return <HumanWaitAction item={item} data={data} inDialog={inDialog} />;
 
     if (item.status === 'Ready' || item.status === 'Queued') return <PartStart part={part} data={data} />;
 

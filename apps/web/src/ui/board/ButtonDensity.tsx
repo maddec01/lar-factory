@@ -5,7 +5,7 @@
 
 import type { ReactNode } from 'react';
 
-import { DensityContext, TintContext } from './ButtonDensityContext';
+import { DensityContext, OutlineContext, TintContext } from './ButtonDensityContext';
 import type { ButtonDensity } from './ButtonKinds';
 
 /** Sets the density of the button kinds inside it: `md` in a dialog's footer or a form, `sm` (the default) elsewhere. */
@@ -27,4 +27,10 @@ export function ButtonDensityProvider({
  *  `tinted={false}` sets it aside, as a yellow card (work that waits on you) does: its actions keep their outline. */
 export function TintedActions({ children, tinted = true }: { children: ReactNode; tinted?: boolean }) {
     return <TintContext.Provider value={tinted}>{children}</TintContext.Provider>;
+}
+
+/** Actions beside another one that is their area's Main, such as a dialog footer's while a brief waits for approval:
+ *  each button inside that asks for its kind with useButtonKind keeps its outline; danger tones keep their recipe. */
+export function OutlinedActions({ children, outlined }: { children: ReactNode; outlined: boolean }) {
+    return <OutlineContext.Provider value={outlined}>{children}</OutlineContext.Provider>;
 }

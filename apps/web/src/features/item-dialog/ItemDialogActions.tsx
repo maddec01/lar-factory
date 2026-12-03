@@ -106,8 +106,9 @@ function statusAction(item: Item, data: BoardData, { working, resume }: ItemStat
     }
 }
 
-/** The status's action, with Open thread on the latest thread beside it unless the action already opens that thread. */
-export function StatusActions({ item, data }: { item: Item; data: BoardData }) {
+/** The status's action, with Open thread on the latest thread beside it unless the action already opens that thread.
+ *  Beside a brief's own approval, a thread T3 asks to approve it in is named Answer in T3, so one control approves. */
+export function StatusActions({ item, data, approving = false }: { item: Item; data: BoardData; approving?: boolean }) {
     const shown = useShownStatus(item);
 
     const action = statusAction(item, data, shown);
@@ -129,7 +130,7 @@ export function StatusActions({ item, data }: { item: Item; data: BoardData }) {
                           item={item}
                           data={data}
                           threadId={action.opens}
-                          label={action.label}
+                          label={approving && action.label === 'Approve brief' ? 'Answer in T3' : action.label}
                           primary={needsAnswer(item) || Boolean(action.primary)}
                       />
                   )

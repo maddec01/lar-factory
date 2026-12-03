@@ -1,6 +1,7 @@
 // Markdown whose ```mermaid blocks draw as diagrams, as a concept map or an item's description holds them.
 
 import { Diagram, RichText } from '@lar-works/design-system';
+import { memo } from 'react';
 
 /** Mermaid runs locally in strict mode. Issue text can't enable HTML or links. */
 async function drawMermaid(source: string, id: string): Promise<string> {
@@ -20,7 +21,8 @@ async function drawMermaid(source: string, id: string): Promise<string> {
     return svg;
 }
 
-export function MarkdownDiagrams({ text }: { text: string }) {
+/** Memoized on its text, so typing beside it never parses it again. */
+export const MarkdownDiagrams = memo(function MarkdownDiagrams({ text }: { text: string }) {
     return (
         <RichText
             text={text}
@@ -36,4 +38,4 @@ export function MarkdownDiagrams({ text }: { text: string }) {
             )}
         />
     );
-}
+});

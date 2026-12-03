@@ -2,7 +2,7 @@
 
 import { useContext } from 'react';
 
-import { DensityContext, TintContext } from './ButtonDensityContext';
+import { DensityContext, OutlineContext, TintContext } from './ButtonDensityContext';
 import { type ButtonKind, buttonKind, type DangerKind, type dangerRecipe, type KindProps, recipe } from './ButtonKinds';
 
 /** buttonKind at the surface's density, as a function of the kind and its danger tone: `kind('main')`, or
@@ -13,15 +13,17 @@ interface KindAtDensity {
 }
 
 /** buttonKind at the surface's density (ButtonDensityProvider, `sm` outside one). Inside TintedActions every kind but
- *  an App control takes the brand tint, keeping its `data-kind`; a danger tone keeps its own recipe. */
+ *  an App control takes the brand tint, keeping its `data-kind`; inside OutlinedActions a Main is an Other; a danger
+ *  tone keeps its own recipe. */
 export function useButtonKind(): KindAtDensity {
     const size = useContext(DensityContext);
     const tinted = useContext(TintContext);
+    const outlined = useContext(OutlineContext);
 
     return ((kind: ButtonKind, tone?: 'danger') => {
         if (tone) return buttonKind(kind as DangerKind, { tone, size });
 
-        const props = buttonKind(kind, { size });
+        const props = buttonKind(outlined && kind === 'main' ? 'other' : kind, { size });
 
         return tinted && kind !== 'control' ? { ...props, variant: recipe.start } : props;
     }) as KindAtDensity;

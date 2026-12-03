@@ -1,5 +1,5 @@
 import type { BriefChangeRequest } from '@lar-factory/shared';
-import { Alert, Button, Stack, Text } from '@lar-works/design-system';
+import { Alert, Button, RichText, Stack, Text } from '@lar-works/design-system';
 import { useState } from 'react';
 
 import { postAction, receive } from '@/services/board/board.service';
@@ -39,7 +39,7 @@ export function BriefChangeHistory({
                             />
                         }
                     >
-                        <Text>{request.note}</Text>
+                        <RichText text={request.note} format="markdown" />
                         <Text variant="caption" tone="muted">
                             {request.delivery.sent
                                 ? 'Sent to shaping owner'

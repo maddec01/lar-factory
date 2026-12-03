@@ -9,14 +9,26 @@ export function chooseStructure(scope: BriefScope) {
             'Confirmed scope needs repositories and openDecisions. Confirm an explicit amendment before choosing structure.',
         );
 
-    const multiple = scope.repositories.length > 1;
-    const structure = multiple ? (scope.openDecisions.length ? 'concept' : 'linked') : 'single';
-    const reason =
-        structure === 'concept'
-            ? 'Several repositories and open product decisions: record decisions as concept parts.'
-            : structure === 'linked'
-              ? 'Scope is settled across several repositories: one parent, one build per repository, blockers by dependency.'
-              : 'One repository: keep a single flow and settle its open questions during shaping.';
+    const settled = scope.openDecisions.length === 0;
+    const choice = (structure: 'single' | 'linked' | 'concept', reason: string) => ({
+        structure,
+        reason,
+        repositories: scope.repositories,
+        openDecisions: scope.openDecisions,
+    });
 
-    return { structure, reason, repositories: scope.repositories, openDecisions: scope.openDecisions };
+    if (scope.repositories.length > 1)
+        return settled
+            ? choice(
+                  'linked',
+                  'Scope is settled across several repositories: one parent, one build per repository, blockers by dependency.',
+              )
+            : choice('concept', 'Several repositories and open product decisions: record decisions as concept parts.');
+
+    return scope.severalBuilds && settled
+        ? choice(
+              'linked',
+              'Several builds requested in one repository: one parent, the requested builds, blockers by dependency.',
+          )
+        : choice('single', 'One repository: keep a single flow and settle its open questions during shaping.');
 }

@@ -180,6 +180,9 @@ function itemMapper(records: WorkRecords, tickets: readonly Item[], setups: read
 
         return rows;
     };
+    /** Work shaping split into builds: a decision, slice or tracker sub-issue is no build part. */
+    const hasBuildParts = (id: string) =>
+        childrenOf(id).some((child) => !child.setAside && !['slice', 'decision'].includes(child.kind));
     const completions = new Map<string, ReturnType<WorkRecords['completion']>>();
     const completionOf = (record: WorkRecord) => {
         let completion = completions.get(record.workId);
@@ -227,6 +230,7 @@ function itemMapper(records: WorkRecords, tickets: readonly Item[], setups: read
             .filter((c) => c.kind === 'slice')
             .map((c): Slice => ({ ...ref(c), progress: sliceProgress(c), workId: c.workId }));
         const work = children.filter((c) => c.kind !== 'slice');
+        const buildParts = hasBuildParts(record.workId);
         const mapBody = record.kind === 'concept' ? records.body(record.workId, 'map') : null;
         const map =
             mapBody !== null
@@ -328,6 +332,15 @@ function itemMapper(records: WorkRecords, tickets: readonly Item[], setups: read
         const doubtHold = briefReviewing ? briefDoubtHold(records, record) : undefined;
         const vocabulary = setups.find((setup) => sameRepo(setup.repo, record.repository))?.vocabulary;
         const disagreement = ticket && vocabulary ? kindDisagreement(record, kindFacts(ticket), vocabulary) : null;
+        const flow =
+            parent?.kind === 'concept' || ticket?.flow === 'linked'
+                ? 'linked'
+                : linkedFlow(record.kind, [
+                      record.repository,
+                      record.kind === 'slice' ? null : parent?.repository,
+                      ...work.map((part) => part.repository),
+                  ]);
+        const partOfGroup = record.kind !== 'slice' && !!parent && hasBuildParts(parent.workId);
         const item: Item = {
             ...(!record.parentId && (record.kind === 'concept' || work.length > 0 || briefReviewing)
                 ? {
@@ -412,14 +425,8 @@ function itemMapper(records: WorkRecords, tickets: readonly Item[], setups: read
             statuses: done ? [] : [derivedStatus],
             deliveryKind: record.deliveryKind,
             kind: record.kind === 'slice' ? 'issue' : record.kind,
-            flow:
-                parent?.kind === 'concept' || ticket?.flow === 'linked'
-                    ? 'linked'
-                    : linkedFlow(record.kind, [
-                          record.repository,
-                          record.kind === 'slice' ? null : parent?.repository,
-                          ...work.map((part) => part.repository),
-                      ]),
+            flow: buildParts || partOfGroup ? 'linked' : flow,
+            ...(buildParts && flow === 'single' && { buildParts: true as const }),
             ...(record.kind === 'decision' ? { decisionMethod: record.decisionMethod ?? null } : {}),
             number: ticketNumber(record.ticket),
             title: record.title || ticket?.title || '',

@@ -674,3 +674,20 @@ test('a renewed consumer approval shows the changed passage beside its complete 
     expect(text(dialog)).toContain('Use the new label contract.');
     expect(buttons(dialog, 'Approve brief')[0]!.disabled).toBe(false);
 });
+
+test.each([
+    ['Use Approve brief in the footer.', {}],
+    ['Use Approve as is in the footer.', { approved: true, approveAsIs: true }],
+    ['Approval follows the brief review.', { briefReviewing: true, briefApproval: undefined }],
+] as const)('a stale approval says where to approve it: %s', async (where, change) => {
+    const parent: Item = { ...unbuilt, id: 'group', kind: 'build', flow: 'linked', status: 'Shaping' };
+    const part = { ...unbuilt, flow: 'linked', parentId: parent.id, staleGate: 'sources', ...change } as Item;
+
+    answerReads(boardOf(parent, part), 'The brief.', () => ({ approval }));
+    await mountPage(boardOf(parent, part));
+
+    const summary = text((await openItem(part.id)).querySelector('[data-item-summary]'));
+
+    expect(summary).toContain('Approval out of date');
+    expect(summary).toContain(where);
+});

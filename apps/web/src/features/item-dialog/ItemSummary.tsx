@@ -14,11 +14,13 @@ import {
     trackerCapabilities,
 } from '@lar-factory/shared';
 import type { Item } from '@lar-factory/shared';
+import { Text } from '@lar-works/design-system';
 
 import { AttachTicket } from './AttachTicket';
 import { CreateTicket } from './CreateTicket';
 import { isGroupParent } from './group-parent';
 import { ItemKindControl } from './ItemKindControl';
+import { approvalAction, type BriefReview } from './useBriefReview';
 import {
     ICON,
     ItemKind,
@@ -34,7 +36,16 @@ import { useBoardStore } from '@/services/board/board.hooks';
 import { ItemSummary as Summary, SummaryBlocked, SummaryParent, SummaryStatus, TrackerLink } from '@/ui/board';
 
 /** `openPart` opens another item in the dialog, such as the concept the item is part of. */
-export function ItemSummary({ item, openPart }: { item: Item; openPart?: ((itemId: string) => void) | undefined }) {
+export function ItemSummary({
+    item,
+    review,
+    openPart,
+}: {
+    item: Item;
+    /** The dialog's brief review, once its record has loaded. */
+    review?: BriefReview | undefined;
+    openPart?: ((itemId: string) => void) | undefined;
+}) {
     const data = useBoardStore((state) => state.data);
     const items = data.items;
     const group = isGroupParent(item, items);
@@ -74,7 +85,18 @@ export function ItemSummary({ item, openPart }: { item: Item; openPart?: ((itemI
                               : (retiredPartLabel(item) ?? word)}
                     </SummaryStatus>
                     {!item.setAside && item.staleGate && (
-                        <SummaryBlocked title={staleGateReason(item) ?? undefined}>Approval out of date</SummaryBlocked>
+                        <>
+                            <SummaryBlocked title={staleGateReason(item) ?? undefined}>
+                                Approval out of date
+                            </SummaryBlocked>
+                            {review && (
+                                <Text variant="caption" tone="muted">
+                                    {review.target && !review.composing
+                                        ? `Use ${approvalAction(review.target)} in the footer.`
+                                        : 'Approval follows the brief review.'}
+                                </Text>
+                            )}
+                        </>
                     )}
                 </>
             }

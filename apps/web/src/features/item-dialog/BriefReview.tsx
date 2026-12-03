@@ -6,7 +6,7 @@ import { Alert, Button, Inline, MarkdownEditor, RichText, Stack, Text } from '@l
 import { memo, useEffect, useRef, type ReactNode } from 'react';
 
 import { BriefRevision } from './BriefRevision';
-import type { BriefReview, ShownBriefText } from './useBriefReview';
+import { approvalAction, type BriefReview, type ShownBriefText } from './useBriefReview';
 import { MarkdownDiagrams } from '@/shared/diagrams/MarkdownDiagrams';
 import { BriefApprovalDetails, BriefBlock, buttonKind, EditorDock, ItemDialogNotices, SectionHeader } from '@/ui/board';
 
@@ -181,7 +181,7 @@ export function BriefActions({ review }: { review: BriefReview }) {
                 loading={sending === 'approval'}
                 onClick={review.approve}
             >
-                {target.asIs ? 'Approve as is' : (target.workIds?.length ?? 0) > 1 ? 'Approve briefs' : 'Approve brief'}
+                {approvalAction(target)}
             </Button>
         </>
     );

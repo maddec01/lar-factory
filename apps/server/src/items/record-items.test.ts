@@ -12,7 +12,7 @@ import {
     type Status,
     type VocabularyMapping,
 } from '@lar-factory/shared';
-import { boardIssue } from '@lar-factory/shared/test/raw-items';
+import { boardIssue, rawIssue, sliceRef } from '@lar-factory/shared/test/raw-items';
 import { DEFAULT_RETENTION, openWorkRecords, type WorkRecords } from '@lar-factory/work-records';
 import { changeKind } from '@lar-factory/work-records/change-kind';
 import assert from 'node:assert/strict';
@@ -835,7 +835,7 @@ test('stale approval names the changed cited answer, contract or brief', async (
     assert.equal(shown().staleGateDetail, 'Brief changed.');
 });
 
-test('recorded work is linked only as a concept, a concept part or a group across repositories', async () => {
+test('recorded work is linked as a concept, through its build parts or across repositories', async () => {
     const records = await open();
     const group = (kind: 'concept' | 'feature', repositories: readonly string[]) => {
         const parent = records.create({ title: `${kind} group`, repository: REPO, kind });
@@ -865,9 +865,71 @@ test('recorded work is linked only as a concept, a concept part or a group acros
         {
             concept: ['linked', 'linked'],
             split: ['linked', 'linked', 'linked'],
-            sameRepo: ['single', 'single', 'single'],
+            sameRepo: ['linked', 'linked', 'linked'],
         },
     );
+});
+
+test('a group in one repository offers one Approve briefs wait, and none while a part is under review', async () => {
+    const records = await open();
+    const parent = records.create({ title: 'Parent', repository: REPO, kind: 'feature', status: 'Shaping' });
+    const parts = ['One', 'Two'].map((title) =>
+        records.createPart({
+            parentId: parent.workId,
+            parentRevision: records.read(parent.workId).revision,
+            title,
+            repository: REPO,
+            kind: 'build',
+            body: completeBrief(title),
+            blockerIds: [],
+        }),
+    );
+    const review = (id: string) => records.recordDoubt(id, records.doubtPackage(id).packageDigest, 'Doubt', 'Clean.');
+    const desk = () => {
+        const items = recordItems(records, [], [REPO]);
+
+        return deskItems({ items }, false).map((item) => [item.id, deskWait(item, false, items).label]);
+    };
+
+    review(parts[0]!.workId);
+    assert.ok(!desk().some(([, label]) => label === 'Approve briefs'));
+    review(parts[1]!.workId);
+    assert.deepEqual(desk(), [[parent.workId, 'Approve briefs']]);
+});
+
+test('slices, tracker sub-issues and set-aside parts leave their parent single-flow', async () => {
+    const records = await open();
+    const sliced = records.create({ title: 'Sliced', repository: REPO, kind: 'build' });
+    const slice = records.create({ title: 'Slice', repository: REPO, kind: 'slice' });
+
+    records.setParent(slice.workId, slice.revision, sliced.workId);
+
+    const parent = records.create({ title: 'Parent', repository: REPO, kind: 'feature', ticket: `${REPO}#1` });
+    const child = records.create({ title: 'Child', repository: REPO, kind: 'feature', ticket: `${REPO}#2` });
+    const tickets = normalizeItems([
+        boardIssue(1, 'List'),
+        rawIssue('I_2', 2, 'List', [], { parent: { ...sliceRef(1, 'OPEN') } }),
+    ]);
+    const flow = () => new Map(recordItems(records, tickets, [REPO]).map((item) => [item.id, item.flow]));
+
+    assert.equal(flow().get(sliced.workId), 'single');
+    assert.equal(flow().get(parent.workId), 'single');
+    assert.equal(flow().get(child.workId), 'single');
+
+    const part = records.createPart({
+        parentId: parent.workId,
+        parentRevision: parent.revision,
+        title: 'Part',
+        repository: REPO,
+        kind: 'build',
+        body: completeBrief('Build it'),
+        blockerIds: [],
+    });
+
+    assert.equal(flow().get(parent.workId), 'linked');
+    assert.equal(flow().get(child.workId), 'linked');
+    records.setAside(part.workId, part.revision);
+    assert.equal(flow().get(parent.workId), 'single');
 });
 
 const singleScope = {

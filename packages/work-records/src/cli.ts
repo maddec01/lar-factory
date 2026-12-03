@@ -72,17 +72,19 @@ Confirmed scope, local only
                                     Choose linked structure for a requested cross-repository outcome;
                                     ask when other repositories' involvement is left open.
                                     Scope schema:
-                                    {repositories:["owner/repo"],openDecisions:[],
+                                    {repositories:["owner/repo"],openDecisions:[],severalBuilds?:boolean,
                                      tests:[],behaviour:[],excluded:[],
                                      size:"Small"|"Larger"|null,
                                      verify:{required:boolean,visibleUi:string|null}}.
                                     Verify only for acceptance needing human judgment or access
                                     the agent lacks; ordinary UI changes alone do not require it.
+                                    Set severalBuilds only when the person asks for several
+                                    builds in one repository.
                                     Empty lists/null size mean unspecified; never invent scope.
   confirmed-scope <work-id> [--markdown]
                                     Read the scope and its source, or render the brief's authoritative
                                     Done when, Scope and Verify sections without re-deriving them.
-  choose-structure <work-id>       Read confirmed repositories/openDecisions; return single,
+  choose-structure <work-id>       Read confirmed repositories/openDecisions/severalBuilds; return single,
                                     linked or concept with its reason. Missing fields refuse.
   brief-scope-check <work-id>       Compare those sections; report missing/extra claims, exit 1
                                     on mismatch or absent scope. Other prose needs Doubt.

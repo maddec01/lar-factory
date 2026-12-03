@@ -80,6 +80,10 @@ function briefTarget(item: Item, items: readonly Item[], record: RecordDetails |
         : null;
 }
 
+/** The footer's approval button for what the dialog asks the user to approve. */
+export const approvalAction = ({ asIs, workIds = [] }: BriefTarget): string =>
+    asIs ? 'Approve as is' : workIds.length > 1 ? 'Approve briefs' : 'Approve brief';
+
 export function useBriefReview(
     item: Item,
     items: readonly Item[],

@@ -43,7 +43,23 @@ test('a group across repositories is linked as a whole, its parts found by local
     expect(flows([parent, front, back])).toEqual({ parent: 'linked', front: 'linked', back: 'linked' });
 });
 
-test('a parent and parts in one repository stay single-flow', () => {
+test("build parts in one repository make a group, not their parent's parent", () => {
+    const epic = work({ id: 'epic' });
+    const parent = work({ id: 'parent', flow: 'linked', buildParts: true, parentId: epic.id });
+    const part = work({ id: 'part', flow: 'linked', parentId: parent.id });
+    const subIssue = work({ id: 'sub', parentId: parent.id });
+    const sibling = work({ id: 'sibling', parentId: epic.id });
+
+    expect(flows([epic, parent, part, subIssue, sibling])).toEqual({
+        epic: 'single',
+        parent: 'linked',
+        part: 'linked',
+        sub: 'linked',
+        sibling: 'single',
+    });
+});
+
+test('a parent with only tracker sub-issues in one repository stays single-flow', () => {
     const parent = work({ id: 'parent' });
 
     expect(flows([parent, work({ id: 'part', parentId: parent.id }), work({ id: 'alone' })])).toEqual({

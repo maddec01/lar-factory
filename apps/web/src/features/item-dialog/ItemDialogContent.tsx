@@ -222,7 +222,7 @@ export function ItemDialogContent({
                             openPart={openPart}
                             lead={
                                 <>
-                                    <ItemSummary item={item} openPart={openPart} />
+                                    <ItemSummary item={item} review={record && review} openPart={openPart} />
                                     <AsideFigures>
                                         {/* A concept's own figures, then its total with its parts, each named. */}
                                         <AgentWork rows item={item} label={total ? 'This concept' : undefined} />

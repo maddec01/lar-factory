@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vite-plus/test';
 
-import { checkBriefScope, scopeMarkdown, type BriefScope } from './brief-scope.ts';
+import { checkBriefScope, parseBriefScope, scopeMarkdown, type BriefScope } from './brief-scope.ts';
 
 const scope: BriefScope = {
     tests: ['Named/default/padded input, ignored extras: exact subprocess stdout, stderr and exit status.'],
@@ -50,4 +50,20 @@ describe('brief scope comparison', () => {
         expect(checkBriefScope(scope, `${older}\n## Verify\nno\n`).ok).toBe(true);
         expect(checkBriefScope(scope, older)).toMatchObject({ ok: true, missing: [], extra: [] });
     });
+});
+
+it('refuses a several-builds request that is not a boolean', () => {
+    const value = {
+        tests: [],
+        behaviour: ['Deliver the greeting.'],
+        excluded: [],
+        size: null,
+        verify: { required: false, visibleUi: null },
+        repositories: ['example/a'],
+        openDecisions: [],
+        severalBuilds: 'false',
+    };
+
+    expect(() => parseBriefScope(value)).toThrow('Scope needs');
+    expect(parseBriefScope({ ...value, severalBuilds: false })).not.toHaveProperty('severalBuilds');
 });

@@ -385,6 +385,8 @@ export interface Item {
     deliveryKind?: import('./managed-labels.ts').SwapKind | null;
     /** Board flow, projected from typed work relationships; private build slices never make it linked. */
     flow: 'single' | 'linked';
+    /** Only its active build parts recorded by shaping make the work a group: all it links is in one repository. */
+    buildParts?: true;
     /** The method in a local decision's body; null when no recognized method is written. */
     decisionMethod?: 'grill' | 'prototype' | 'research' | 'task' | null;
     /** A ticket is a repository issue or an Azure work item. */

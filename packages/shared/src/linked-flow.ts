@@ -27,11 +27,13 @@ export function settleFlows(items: readonly Item[]): Item[] {
         const members = [head, ...group];
 
         if (
-            members.some((member) => member.flow === 'linked') ||
+            head.buildParts ||
             linkedFlow(
                 head.kind,
                 members.map((member) => member.repo),
-            ) === 'linked'
+            ) === 'linked' ||
+            // A part's own group in one repository doesn't make its parent a group.
+            members.some((member) => member.flow === 'linked' && !member.buildParts)
         )
             for (const member of members) linked.add(member);
     }

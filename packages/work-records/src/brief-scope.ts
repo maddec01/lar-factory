@@ -8,6 +8,8 @@ export interface BriefScope {
     /** Absent on legacy confirmations; structure choice requires both fields. */
     repositories?: string[];
     openDecisions?: string[];
+    /** The person asked for several builds in one repository; absent otherwise. */
+    severalBuilds?: true;
     tests: string[];
     behaviour: string[];
     excluded: string[];
@@ -48,10 +50,14 @@ const line = (value: unknown): string => {
 };
 
 export function parseBriefScope(value: unknown): BriefScope {
-    const hasStructure = !!value && typeof value === 'object' && ('repositories' in value || 'openDecisions' in value);
+    const hasStructure =
+        !!value &&
+        typeof value === 'object' &&
+        ('repositories' in value || 'openDecisions' in value || 'severalBuilds' in value);
     // Shaping no longer records files; an older confirmation's files list is ignored.
     const input = object(value, [
         ...(value && typeof value === 'object' && 'files' in value ? ['files'] : []),
+        ...(value && typeof value === 'object' && 'severalBuilds' in value ? ['severalBuilds'] : []),
         'tests',
         'behaviour',
         'excluded',
@@ -91,6 +97,10 @@ export function parseBriefScope(value: unknown): BriefScope {
     if (hasStructure) {
         scope.repositories = list('repositories');
         scope.openDecisions = list('openDecisions');
+
+        if (input.severalBuilds !== undefined && typeof input.severalBuilds !== 'boolean') invalid();
+
+        if (input.severalBuilds) scope.severalBuilds = true;
 
         if (
             !scope.repositories.length ||

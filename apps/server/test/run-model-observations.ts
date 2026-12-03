@@ -5,10 +5,12 @@ import { readFileSync } from 'node:fs';
 import { loadModelChoices } from '../src/t3/model-choices.ts';
 
 export async function readExecutionModels(): Promise<ExecutionModel[]> {
-    return loadModelChoices(
-        process.env.T3_SETTINGS!,
-        new URL('./model-manifest.sample.json', import.meta.url).pathname,
-    ).flatMap((group) =>
+    return loadModelChoices({
+        settings: process.env.T3_SETTINGS!,
+        manifest: new URL('./model-manifest.sample.json', import.meta.url).pathname,
+        clientSettings: '',
+        reported: new Map(),
+    }).groups.flatMap((group) =>
         group.models.map((model) => ({
             instanceId: group.instanceId,
             model: model.slug,
@@ -20,6 +22,10 @@ export async function readExecutionModels(): Promise<ExecutionModel[]> {
             ],
         })),
     );
+}
+
+export async function readServerConfig(): Promise<unknown> {
+    throw Error('Spawned boards have no T3 to ask for its provider list.');
 }
 
 export async function readExecutionProjection(threadId: string) {

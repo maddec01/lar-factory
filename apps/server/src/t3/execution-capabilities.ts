@@ -113,6 +113,11 @@ export async function readExecutionModels(): Promise<ExecutionModel[]> {
     return executionModels(await readExecutionValue('subscribeServerConfig', {}));
 }
 
+/** T3's server config, whose `providers` list each instance's models. It may hold secrets, so keep only what is needed. */
+export function readServerConfig(): Promise<unknown> {
+    return readExecutionValue('server.getConfig', {});
+}
+
 export function readExecutionProjection(threadId: string): Promise<unknown> {
     return readExecutionValue('orchestration.getThreadProjection', { threadId });
 }

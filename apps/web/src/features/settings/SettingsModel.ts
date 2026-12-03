@@ -57,6 +57,7 @@ export type SettingsData = Pick<
     | 'buildLimit'
     | 'autoBuild'
     | 'modelChoices'
+    | 'modelNames'
     | 't3Defaults'
     | 't3Availability'
 > & { everRead: boolean };
@@ -75,6 +76,7 @@ export function settingsData({
     buildLimit,
     autoBuild,
     modelChoices,
+    modelNames,
     t3Defaults,
     t3Availability,
     fetchedAt,
@@ -93,6 +95,7 @@ export function settingsData({
         buildLimit,
         autoBuild,
         modelChoices,
+        modelNames,
         t3Defaults,
         t3Availability,
         everRead: !!fetchedAt,

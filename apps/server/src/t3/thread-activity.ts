@@ -192,6 +192,7 @@ function threadActivity({ items, runLive, agents, commandRunning, readAt }: Acti
         return {
             title: agentTitle(row.title),
             ...(row.model ? { model: row.model } : {}),
+            ...(row.instanceId ? { instanceId: row.instanceId } : {}),
             ...(action ? { action, ...(actionDetail && actionDetail !== action ? { actionDetail } : {}) } : {}),
             ...((actionAt ?? row.startedAt) ? { actionAt: (actionAt ?? row.startedAt)! } : {}),
         };

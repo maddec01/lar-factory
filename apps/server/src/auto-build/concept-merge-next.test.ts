@@ -104,6 +104,7 @@ async function fixture(autoOn = false, limit = 1) {
         setting: () => setting,
         limit: () => limit,
         offerModelChoices: () => choices,
+        modelsPending: () => false,
         dir,
     });
     let dispatched = Promise.resolve();

@@ -1,19 +1,11 @@
-import {
-    offers,
-    modelDisplayName,
-    storedChoice,
-    t3DefaultDetail,
-    type ModelChoice,
-    type ModelGroup,
-    type ModelSelection,
-} from '@lar-factory/shared';
+import { offers, storedChoice, type ModelChoice, type ModelGroup } from '@lar-factory/shared';
 import { DropdownMenu } from '@lar-works/design-system';
 // The model menu shared by Start, Start after and Settings: Project default in T3 first, then models grouped by provider instance.
 import { useId } from 'react';
 
 export function ModelEntries({
     groups,
-    t3Default,
+    defaultDetail,
     selected,
     heading,
     held,
@@ -22,7 +14,8 @@ export function ModelEntries({
     onPick,
 }: {
     groups: ModelGroup[];
-    t3Default?: ModelSelection | undefined;
+    /** The Project default in T3 entry's second line. */
+    defaultDetail?: string | undefined;
     selected?: ModelChoice;
     heading: string;
     held?: string;
@@ -55,12 +48,12 @@ export function ModelEntries({
     return (
         <DropdownMenu.RadioGroup value={checked} aria-labelledby={`${headings}-with`}>
             <DropdownMenu.Label id={`${headings}-with`}>{heading}</DropdownMenu.Label>
-            {entry('Project default in T3', undefined, undefined, t3DefaultDetail(groups, t3Default))}
+            {entry('Project default in T3', undefined, undefined, defaultDetail)}
             {groups.map((group, i) => (
                 <DropdownMenu.Group key={group.instanceId} aria-labelledby={`${headings}-${i}`}>
                     <DropdownMenu.Label id={`${headings}-${i}`}>{group.name}</DropdownMenu.Label>
                     {group.models.map((model) =>
-                        entry(modelDisplayName(groups, model.slug), {
+                        entry(model.label, {
                             instanceId: group.instanceId,
                             model: model.slug,
                         }),

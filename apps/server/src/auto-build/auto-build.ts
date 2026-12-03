@@ -50,6 +50,8 @@ export interface AutoBuildDeps {
     limit: () => number;
     /** Reads the model choices T3 offers now into the board data; none when they can't be read. */
     offerModelChoices: () => ModelGroup[];
+    /** Whether T3 has yet to report the enabled instance's models. */
+    modelsPending: (instanceId: string) => boolean;
     /** The data folder, which holds the pauses and the lock; tests give their own. */
     dir?: string;
     /** The clock; tests give their own. */
@@ -89,6 +91,7 @@ export function createAutoBuild({
     setting,
     limit,
     offerModelChoices,
+    modelsPending,
     dir = boardDataDir(),
     now = Date.now,
 }: AutoBuildDeps): AutoBuild {
@@ -257,7 +260,8 @@ export function createAutoBuild({
 
         if (!choices.length) return MODELS_UNREADABLE;
 
-        if (model && !findModelChoice(choices, model)) return MODEL_GONE;
+        if (model && !findModelChoice(choices, model))
+            return modelsPending(model.instanceId) ? MODELS_UNREADABLE : MODEL_GONE;
 
         return null;
     }

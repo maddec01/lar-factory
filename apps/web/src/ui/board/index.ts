@@ -136,6 +136,8 @@ export {
     SummaryParent,
     SummaryStatus,
     WarningNote,
+    EditorDock,
+    ItemDialogNotices,
 } from './ItemDialog';
 export {
     AddDescription,
@@ -225,8 +227,7 @@ export { MapStack, MapStackItem } from './CompactWorkMap';
 export { workHoldReason } from './work-hold-reason';
 
 export { OneLineAction, StartAfterButton } from './StartAfterButton';
-export { BriefChanges } from './BriefChanges';
-export { BriefApprovalDetails } from './BriefApprovalDetails';
+export { BriefApprovalDetails, BriefBlock } from './BriefApprovalDetails';
 
 export { OutcomeForm, OutcomeFix } from './OutcomeForm';
 export { BriefDependencyStatus } from './BriefDependencyStatus';

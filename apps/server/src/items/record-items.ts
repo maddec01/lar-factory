@@ -4,6 +4,7 @@
 // Spec sync can update title and brief; it never moves, restructures or blocks work.
 
 import {
+    BRIEF_APPROVAL_REASON,
     kindDisagreement,
     linkedFlow,
     settleFlows,
@@ -404,9 +405,7 @@ function itemMapper(records: WorkRecords, tickets: readonly Item[], setups: read
                             : staleGateDetail
                               ? `${staleGateDetail} Review and approve the current product content.`
                               : staleGateReason({ staleGate })) ??
-                        (activeBuild
-                            ? 'Review and approve the current product content before Build continues.'
-                            : 'Review the complete brief before it becomes Ready.'),
+                        (activeBuild ? BRIEF_APPROVAL_REASON.build : BRIEF_APPROVAL_REASON.initial),
                 },
             }),
             status: derivedStatus,

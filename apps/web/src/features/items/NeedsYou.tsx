@@ -1,8 +1,11 @@
 import {
+    asksOnlyBriefApproval,
     deskItems,
+    dependencyProofs,
     deskWait,
     itemName,
     needsAnswer,
+    openQuestionThread,
     prReadiness,
     questionWaitReason,
     supersededReleaseQuestion,
@@ -42,8 +45,30 @@ const REVIEW_ASKS: Record<string, string> = {
     'Checks failed': 'A check failed on the pull request: look at it before going on.',
 };
 
-/** Why the work waits on you, in words only: the dialog's footer carries every action that answers it. */
-export function NeedsYou({ item, data }: { item: Item; data: BoardData }) {
+/** Whether the item waits for nothing but the approval the dialog's footer offers. */
+const waitsOnlyForApproval = (item: Item) => {
+    const question = openQuestionThread(item);
+
+    return (
+        asksOnlyBriefApproval(item) &&
+        !item.needsYou?.offers.length &&
+        !item.ticketEditHeld &&
+        !dependencyProofs(item).length &&
+        (!question || question.pendingRequest?.kind === 'brief-approval')
+    );
+};
+
+/** Why the work waits on you, in words only: the dialog's footer carries every action that answers it. `approving` names
+ *  the work whose briefs the footer offers to approve; the generic request to approve them says nothing more. */
+export function NeedsYou({
+    item,
+    data,
+    approving,
+}: {
+    item: Item;
+    data: BoardData;
+    approving?: readonly string[] | null;
+}) {
     const cleanupResult = useActionStore((state) => state.cleanupResults[item.id]);
     const unavailable = useActivityUnavailable();
     const kindOf = useButtonKind();
@@ -51,11 +76,14 @@ export function NeedsYou({ item, data }: { item: Item; data: BoardData }) {
     if (Array.isArray(item.threads) && item.threads.some((thread) => supersededReleaseQuestion(item, thread)))
         return <NeedsYouNotice reason={questionWaitReason(item)} />;
 
+    if (approving?.includes(item.id) && asksOnlyBriefApproval(item) && !item.needsYou?.offers.length)
+        return cleanupResult ? <NeedsYouResult>{cleanupResult}</NeedsYouResult> : null;
+
     if (!item.needsYou) {
         // A concept or parent whose parts wait on you says which, so its dialog leads with them as the board's row does.
         const parts = needsAnswer(item) ? [] : deskItems(data, unavailable).filter((part) => part.parentId === item.id);
 
-        if (parts.length && !cleanupResult) {
+        if (parts.some((part) => !approving?.includes(part.id) || !waitsOnlyForApproval(part)) && !cleanupResult) {
             const [first] = parts;
             const wait = deskWait(first!, unavailable, data.items).label;
             const what =

@@ -8,9 +8,10 @@
 // its shaping threads. The board's fields show at
 // once; the description, comments and people load when it opens. Its footer has GitHub, or Azure DevOps for a work
 // item, Open thread on its latest thread unless that is the action, and the one action the item's status asks for, with
-// Move to List and Abandon at its left. A concept also lists its parts, each opening its own details. Its description has
+// Move to List and Abandon at its left; while a brief waits for approval, its Approve and Request changes join them, with
+// the feedback editor docked above. A concept also lists its parts, each opening its own details. Its description has
 // Edit, and its header an expand control that grows it, the open editor taking the height. Closing it
-// or opening a part with unsaved edits asks "Discard changes?" first.
+// or opening a part with unsaved edits or an unsent change request asks "Discard changes?" first.
 
 import type { BoardData, Item } from '@lar-factory/shared';
 import { Modal, useModalClose } from '@lar-works/design-system';
@@ -18,6 +19,7 @@ import { type ComponentProps, useEffect, useRef } from 'react';
 
 import { ItemDialogContent } from './ItemDialogContent';
 import { useItemDialogStore } from './ItemDialogStore';
+import { useBriefReview } from './useBriefReview';
 import { useDescriptionEdit } from './useDescriptionEdit';
 import { useArchiveStore } from '@/services/archive/archive.hooks';
 import { useBoardStore } from '@/services/board/board.hooks';
@@ -46,6 +48,7 @@ function GuardedContent(props: Omit<ComponentProps<typeof ItemDialogContent>, 'o
 function ItemModal({ item, data, now, close }: { item: Item; data: BoardData; now: number; close: () => void }) {
     const { read, refresh } = useItemDetails(item.id, item.updatedAt);
     const edit = useDescriptionEdit(item.id, read, refresh);
+    const review = useBriefReview(item, data.items, read.state === 'loaded' ? read.details.record : undefined, refresh);
     const seenRevision = useRef(item.revision);
     const gateState = JSON.stringify([
         item.staleGate,
@@ -83,13 +86,18 @@ function ItemModal({ item, data, now, close }: { item: Item; data: BoardData; no
 
     return (
         <Modal
-            dirty={edit.dirty}
+            dirty={edit.dirty || review.dirty}
             discardLabels={{
-                consequence: 'Your edits to the description haven’t been saved.',
+                consequence: [
+                    edit.dirty && 'Your edits to the description haven’t been saved.',
+                    review.dirty && 'Your change request hasn’t been sent.',
+                ]
+                    .filter(Boolean)
+                    .join(' '),
                 confirmLabel: 'Discard',
             }}
             onClose={close}
-            loading={edit.saving}
+            loading={edit.saving || review.sending === 'changes'}
         >
             <GuardedContent
                 item={item}
@@ -97,6 +105,7 @@ function ItemModal({ item, data, now, close }: { item: Item; data: BoardData; no
                 now={now}
                 read={read}
                 edit={edit}
+                review={review}
                 refresh={refresh}
                 expanded={expanded}
                 toggleExpanded={toggleExpanded}

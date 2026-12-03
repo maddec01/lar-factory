@@ -156,8 +156,9 @@ export function PartRow({
                     <RowMetaEnd cost={<Figures s={figures} item={item} />} age={!done && <Age at={item.updatedAt} />} />
                 </RowMeta>
                 <RowSide>
-                    {/* The same action as its Work map card, so switching views never changes what a part offers. */}
-                    <PartAction part={part} data={data} />
+                    {/* The same action as its Work map card, so switching views never changes what a part offers, but the
+                        approval a concept's dialog keeps in its footer. */}
+                    <PartAction part={part} data={data} inDialog={!!onOpen} />
                 </RowSide>
             </RowFirst>
             {!done && ['Ready', 'Queued', 'In progress'].includes(item.status) && (

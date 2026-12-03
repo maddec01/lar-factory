@@ -171,6 +171,17 @@ export function deskWait(item: Item, unavailable = false, all: readonly Item[] =
     };
 }
 
+/** The requests to approve an initial or continuing build's brief, which say nothing the approval action doesn't. */
+export const BRIEF_APPROVAL_REASON = {
+    initial: 'Review the complete brief before it becomes Ready.',
+    build: 'Review and approve the current product content before Build continues.',
+} as const;
+
+/** Whether all the item's notice says is the generic request to approve its brief. */
+export const asksOnlyBriefApproval = (item: Item): boolean =>
+    !!item.briefApproval &&
+    Object.values<string>(BRIEF_APPROVAL_REASON).includes(item.needsYou?.reason ?? item.briefApproval.reason);
+
 /** A gate's full brief belongs in the Brief section and T3, not a flattened wait notice. */
 export function questionWaitReason(item: Item): string {
     if (Array.isArray(item.threads) && item.threads.some((thread) => supersededReleaseQuestion(item, thread)))

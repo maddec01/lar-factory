@@ -5,10 +5,11 @@ import { useState } from 'react';
 import { writeState } from './ActionAvailability';
 import { notify } from '@/features/notices';
 import { postAction, receive } from '@/services/board/board.service';
-import { buttonKind } from '@/ui/board';
+import { useButtonKind } from '@/ui/board';
 
 /** Resume the recorded release owner through its durable notification; no shaping launch. */
 export function ResumeRelease({ item, data }: { item: Item; data: BoardData }) {
+    const kindOf = useButtonKind();
     const [pending, setPending] = useState(false);
     const resume = async () => {
         if (pending) return;
@@ -26,7 +27,7 @@ export function ResumeRelease({ item, data }: { item: Item; data: BoardData }) {
 
     return (
         <Button
-            {...buttonKind('main')}
+            {...kindOf('main')}
             {...writeState(data)}
             busy={pending}
             aria-disabled={pending || undefined}

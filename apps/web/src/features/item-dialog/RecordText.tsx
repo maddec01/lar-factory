@@ -15,13 +15,13 @@ import {
 import { Button, Disclosure, RichText, Text } from '@lar-works/design-system';
 import { useState } from 'react';
 
-import { ApproveBrief } from './ApproveBrief';
 import { BriefChangeHistory } from './BriefChangeHistory';
+import { BriefsToApprove } from './BriefReview';
 import { DependencyStatus } from './DependencyStatus';
 import { exportMarkdown } from './ExportRecord';
-import { isGroupParent } from './group-parent';
 import { SavedRunSettings } from './SavedRunSettings';
 import { SelectedReviewers } from './SelectedReviewers';
+import { briefUnderReview, type BriefReview } from './useBriefReview';
 import { useBoardStore } from '@/services/board/board.hooks';
 import { MarkdownDiagrams } from '@/shared/diagrams/MarkdownDiagrams';
 import { ActionError, buttonKind, DetailFact, FactList, InlineList, MainSection, SectionHeader } from '@/ui/board';
@@ -72,34 +72,18 @@ export function RecordText({
     item,
     record,
     spec = false,
+    review,
     refresh,
 }: {
     spec?: boolean;
     item: Item;
     record: RecordDetails;
+    review: BriefReview;
     refresh?: () => Promise<boolean>;
 }) {
     const [exported, setExported] = useState<Exported>({ state: 'idle' });
     const items = useBoardStore((state) => state.data.items);
-    const group = isGroupParent(item, items);
-    const pendingBriefs = group
-        ? items
-              .filter(
-                  (part) =>
-                      part.parentId === item.id &&
-                      part.passingBrief === false &&
-                      !part.briefChangesRequested &&
-                      !['concept', 'decision', 'slice'].includes(part.kind) &&
-                      part.status !== 'Done',
-              )
-              .map((part) => part.id)
-        : [];
-    const reviewing =
-        item.status === 'Done'
-            ? undefined
-            : item.briefReviewing
-              ? item
-              : items.find((part) => pendingBriefs.includes(part.id) && part.briefReviewing);
+    const reviewing = briefUnderReview(item, items);
     const answer = record.bodyKind === 'decision' ? record.answer?.trim() : undefined;
     const body =
         record.bodyKind === 'map'
@@ -119,31 +103,20 @@ export function RecordText({
             !!item.conceptBuild?.members.length ||
             !!item.releasePlan);
     const title = spec ? 'Work record' : answer ? 'Outcome' : linkedMap ? 'Linked work' : TITLE[record.bodyKind];
-    // A single item's own brief waiting for approval.
-    const approvable =
-        !group &&
-        !item.setAside &&
-        record.bodyKind === 'brief' &&
-        Boolean(record.body) &&
-        !item.briefChangesRequested &&
-        !item.briefReviewing &&
-        item.passingBrief === false &&
-        item.status !== 'Done';
+    const { target } = review;
     // What the record holds besides its text: a Spec's record shows only these, under the Spec's own heading row.
     const extras =
         finished ||
         Boolean(record.briefChangeRequests) ||
         Boolean(reviewing) ||
-        (!item.setAside && pendingBriefs.length > 0) ||
-        approvable ||
-        Boolean(item.approveAsIs) ||
+        Boolean(target) ||
         Boolean(record.reviewers) ||
         Boolean(record.runSettings) ||
         Boolean(buildPhase) ||
         record.reviewRounds.length > 0;
     // No text yet: one quiet line says who writes it, with no heading or Export over nothing.
     const unwritten = !spec && !answer && !body;
-    // An approvable brief shows the text its approval request returned in place of this body.
+    // A single item's brief waiting for approval shows the text its approval request returned in place of this body.
     const recordBody = !spec && !unwritten && (
         <div data-record-body>
             <MarkdownDiagrams text={answer || body!} />
@@ -153,28 +126,39 @@ export function RecordText({
     // With a Spec, the Spec's heading row carries Export, so a record with nothing else to show adds nothing.
     if (spec && !extras && !(record.bodyKind === 'brief' && item.blockers.some((b) => b.dependency))) return null;
 
+    const exporter = !spec && <ExportMarkdown itemId={item.id} exported={exported} setExported={setExported} />;
+    const header = unwritten ? (
+        <SectionHeader
+            heading={title}
+            empty={
+                plannedLinkedMap
+                    ? undefined
+                    : linkedMap
+                      ? 'No delivery plan yet. Shaping writes it.'
+                      : record.bodyKind === 'brief'
+                        ? 'No brief yet. Shaping writes it.'
+                        : `No ${title.toLowerCase()} yet.`
+            }
+            prose
+        />
+    ) : (
+        <SectionHeader heading={title} prose>
+            {exporter}
+        </SectionHeader>
+    );
+
     return (
         <MainSection
             as="section"
             header={
-                unwritten ? (
-                    <SectionHeader
-                        heading={title}
-                        empty={
-                            plannedLinkedMap
-                                ? undefined
-                                : linkedMap
-                                  ? 'No delivery plan yet. Shaping writes it.'
-                                  : record.bodyKind === 'brief'
-                                    ? 'No brief yet. Shaping writes it.'
-                                    : `No ${title.toLowerCase()} yet.`
-                        }
-                        prose
-                    />
-                ) : (
-                    <SectionHeader heading={title} prose>
-                        {!spec && <ExportMarkdown itemId={item.id} exported={exported} setExported={setExported} />}
+                target?.workIds ? (
+                    <SectionHeader heading="Briefs" prose />
+                ) : target ? (
+                    <SectionHeader heading="Brief" prose>
+                        {exporter}
                     </SectionHeader>
+                ) : (
+                    header
                 )
             }
             data-record
@@ -185,13 +169,13 @@ export function RecordText({
             <ExportedLine exported={exported} />
             {record.bodyKind === 'brief' && <DependencyStatus item={item} />}
             {reviewing && <Text role="status">{buildActivity(reviewing).label}</Text>}
-            {!item.setAside && !reviewing && pendingBriefs.length > 0 && (
-                <ApproveBrief itemId={pendingBriefs[0]!} workIds={pendingBriefs} onApproved={refresh} />
-            )}
-            {approvable || (item.approveAsIs && !item.setAside) ? (
-                <ApproveBrief itemId={item.id} asIs={!approvable} body={recordBody} onApproved={refresh} />
-            ) : (
-                recordBody
+            {target ? <BriefsToApprove review={review} body={!target.workIds && recordBody} /> : recordBody}
+            {/* A group's map follows its briefs, under its own heading. */}
+            {target?.workIds && (
+                <>
+                    {!spec && header}
+                    {recordBody}
+                </>
             )}
             {!spec && answer && body && (
                 <Disclosure label="Original question" presentation="section">

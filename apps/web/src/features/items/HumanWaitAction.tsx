@@ -12,22 +12,30 @@ import { useRetroChoice } from './useRetroChoice';
 import { useItemDialogStore } from '@/features/item-dialog';
 import { TintedActions, useButtonKind } from '@/ui/board';
 
+interface WaitProps {
+    item: Item;
+    data: BoardData;
+    /** In an item dialog, whose footer alone approves briefs. */
+    inDialog?: boolean;
+}
+
 /** The action on a yellow card (work that waits on you), and Open thread as a square icon in the right corner unless it is
  *  the action. A yellow card's action is always outlined, whatever surface it sits on (ButtonKinds' rule). */
-export function HumanWaitAction({ item, data }: { item: Item; data: BoardData }) {
+export function HumanWaitAction({ item, data, inDialog = false }: WaitProps) {
     return (
         <TintedActions tinted={false}>
-            <WaitAction item={item} data={data} />
+            <WaitAction item={item} data={data} inDialog={inDialog} />
         </TintedActions>
     );
 }
 
-function WaitAction({ item, data }: { item: Item; data: BoardData }) {
+function WaitAction({ item, data, inDialog }: WaitProps) {
     const wait = deskWait(item, useActivityUnavailable(), data.items);
     const kindOf = useButtonKind();
     const { action } = wait;
 
-    if (!action) return null;
+    // Opening the part, as its row does, is all its Approve brief would do.
+    if (!action || (inDialog && action.kind === 'details' && action.label === 'Approve brief')) return null;
 
     if (action?.kind === 'pr-feedback') return <PrFeedback item={item} data={data} />;
 
@@ -47,7 +55,12 @@ function WaitAction({ item, data }: { item: Item; data: BoardData }) {
         );
 
     return action?.kind === 'thread' ? (
-        <OpenThread item={item} data={data} threadId={action.threadId} label={action.label} />
+        <OpenThread
+            item={item}
+            data={data}
+            threadId={action.threadId}
+            label={inDialog && action.label === 'Approve brief' ? 'Answer in T3' : action.label}
+        />
     ) : (
         <>
             <PrLink item={item} label={action?.label ?? 'Open PR'} />

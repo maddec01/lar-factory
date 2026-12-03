@@ -6,7 +6,7 @@ import { TicketIcon } from '@lar-works/design-system/icons';
 import { linkRecipe } from '@lar-works/design-system/primitives';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 
-import { ButtonDensityProvider } from './ButtonDensity';
+import { ButtonDensityProvider, OutlinedActions } from './ButtonDensity';
 import type { DataAttributes } from './DataAttributes';
 import { StateWord } from './StateWord';
 import { GroupTitle } from './TextParts';
@@ -399,14 +399,59 @@ export function AccessNotice({
     );
 }
 
+/** The dialog's editor on a note about it: `docked` between the scrolling body and the footer at one height, so what it
+ *  is about stays in view, or at the body's end, where it scrolls with the rest and comes into view as it opens. */
+export function EditorDock({
+    docked,
+    tight = false,
+    children,
+    ...data
+}: {
+    /** Between the body and the footer; else at the body's end. */
+    docked: boolean;
+    /** Docked lower, while an error under it takes some of its room. */
+    tight?: boolean;
+    /** Its heading, a MarkdownEditor that fills while docked, and a line under it. */
+    children: ReactNode;
+} & DataAttributes) {
+    const ref = useRef<HTMLDivElement>(null);
+
+    useEffect(() => {
+        if (!docked) ref.current?.scrollIntoView({ block: 'nearest' });
+    }, [docked]);
+
+    return (
+        <div
+            {...data}
+            ref={ref}
+            className={`flex min-w-0 flex-col gap-2 ${docked ? `border-line shrink-0 border-t px-5 py-3 sm:px-6 ${tight ? 'h-[min(20rem,30dvh)]' : 'h-[min(20rem,40dvh)]'}` : 'pt-5'}`}
+        >
+            {children}
+        </div>
+    );
+}
+
+/** What went wrong with the footer's actions, between the body and the footer. */
+export function ItemDialogNotices({
+    children,
+}: {
+    /** The alerts. */
+    children: ReactNode;
+}) {
+    return <div className="border-line grid shrink-0 gap-2 border-t px-5 py-3 sm:px-6">{children}</div>;
+}
+
 /** A group of the footer's actions: the `leading` ones that move the item, in small text, or the rest at its end. Its
  *  buttons are the dialog footer's `md` 32px, as in every dialog. */
 export function DialogActions({
     presentation = 'trailing',
+    outlined = false,
     children,
 }: {
     /** `leading` for the actions that move the item, in small text; `trailing` for the rest, at the end. */
     presentation?: 'leading' | 'trailing';
+    /** Another action here is the Main one, so every control that asks for its kind keeps its outline. */
+    outlined?: boolean;
     /** The actions. */
     children: ReactNode;
 }) {
@@ -418,7 +463,9 @@ export function DialogActions({
                     : 'inline-flex max-w-full min-w-0 flex-wrap items-center justify-end gap-1.5'
             }
         >
-            <ButtonDensityProvider density="md">{children}</ButtonDensityProvider>
+            <ButtonDensityProvider density="md">
+                <OutlinedActions outlined={outlined}>{children}</OutlinedActions>
+            </ButtonDensityProvider>
         </span>
     );
 }

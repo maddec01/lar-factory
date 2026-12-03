@@ -5,6 +5,7 @@ import { groupProgress, itemName, sameRepo, writeAccessProblem } from '@lar-fact
 import type { BoardData, Item } from '@lar-factory/shared';
 import { Modal } from '@lar-works/design-system';
 
+import { BriefActions, BriefChangesEditor, BriefProblems } from './BriefReview';
 import { canStopShaping } from './can-stop-shaping';
 import { CompleteReleaseStep } from './CompleteReleaseStep';
 import { ConceptParts, ConceptWork } from './ConceptParts';
@@ -21,6 +22,7 @@ import { RecordText } from './RecordText';
 import { hasRelations } from './Relations';
 import { RetroFollowups } from './RetroFollowups';
 import { StopShaping } from './StopShaping';
+import { pendingBriefs, type BriefReview } from './useBriefReview';
 import { useConceptTotal } from './useConceptTotal';
 import type { DescriptionEdit } from './useDescriptionEdit';
 import { useMovesItem } from './useMovesItem';
@@ -41,6 +43,7 @@ import {
 import { ItemAgents, isDone, partRef, partsOf } from '@/features/line';
 import type { ItemDetailsRead } from '@/services/items/items.hooks';
 import { ExpandButton } from '@/shared/dialogs/ExpandDialog';
+import { useMediaQuery } from '@/shared/media/useMediaQuery';
 import {
     ReleaseProgress,
     DialogActions,
@@ -51,12 +54,17 @@ import {
     WarningNote,
 } from '@/ui/board';
 
+/** A window too short for the docked editor beside a readable part of the brief. Nothing but the window moves the
+ *  editor, as moving it remounts it. */
+const SHORT_WINDOW = '(max-height: 44rem)';
+
 interface ContentProps {
     item: Item;
     data: BoardData;
     now: number;
     read: ItemDetailsRead;
     edit: DescriptionEdit;
+    review: BriefReview;
     refresh: () => Promise<boolean>;
     expanded: boolean;
     toggleExpanded: () => void;
@@ -69,6 +77,7 @@ export function ItemDialogContent({
     now,
     read,
     edit,
+    review,
     refresh,
     expanded,
     toggleExpanded,
@@ -98,23 +107,19 @@ export function ItemDialogContent({
 
     // A group's record is its map, the long read, after its parts; while its briefs wait for the user's approval, the
     // review leads instead.
-    const groupRecord = record && (record.body?.trim() || record.answer?.trim()) && (
+    const groupRecord = record && (review.target || record.body?.trim() || record.answer?.trim()) && (
         <RecordText
             item={item}
             record={record}
+            review={review}
             refresh={refresh}
             spec={read.state === 'loaded' && Boolean(read.details.spec)}
         />
     );
-    // The same briefs the record offers to approve: build work, not decisions, that hasn't passed and isn't sent back.
-    const reviewFirst = data.items.some(
-        (part) =>
-            part.parentId === item.id &&
-            part.passingBrief === false &&
-            !part.briefChangesRequested &&
-            !['concept', 'decision', 'slice'].includes(part.kind) &&
-            part.status !== 'Done',
-    );
+    const reviewFirst = pendingBriefs(item, data.items).length > 0;
+    const approving = review.target !== null || review.composing;
+    const short = useMediaQuery(SHORT_WINDOW);
+    const editor = review.composing && (short ? 'inline' : 'docked');
 
     return (
         <Modal.Content
@@ -137,7 +142,7 @@ export function ItemDialogContent({
                             {/* Then what waits on you, before the rest. */}
                             {!item.setAside && (
                                 // Only why it waits on you: every action that answers it sits in the footer.
-                                <NeedsYou item={item} data={data} />
+                                <NeedsYou item={item} data={data} approving={review.ids} />
                             )}
                             {!item.setAside && <RetroFollowups item={item} />}
                             {/* What its agents do now, before the ticket's own facts. */}
@@ -181,6 +186,7 @@ export function ItemDialogContent({
                                 <RecordText
                                     item={item}
                                     record={record}
+                                    review={review}
                                     refresh={refresh}
                                     spec={read.state === 'loaded' && Boolean(read.details.spec)}
                                 />
@@ -232,7 +238,10 @@ export function ItemDialogContent({
                         />
                     </ItemDialogColumns>
                 </ItemDialogBody>
+                {editor === 'inline' && <BriefChangesEditor review={review} docked={false} />}
             </Modal.Body>
+            {editor === 'docked' && <BriefChangesEditor review={review} docked />}
+            <BriefProblems review={review} />
             <Modal.Footer
                 leading={
                     (moves || canStopShaping(item) || offersChoices(item, 'moves')) && (
@@ -246,8 +255,9 @@ export function ItemDialogContent({
                 }
             >
                 {/* Every action the item's state asks for, with Open thread on its latest thread beside it. */}
-                <DialogActions>
-                    <StatusActions item={item} data={data} />
+                <DialogActions outlined={approving}>
+                    <StatusActions item={item} data={data} approving={approving} />
+                    <BriefActions review={review} />
                 </DialogActions>
             </Modal.Footer>
         </Modal.Content>

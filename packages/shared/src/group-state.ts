@@ -98,12 +98,15 @@ export function groupBuildProgress(parent: Item, data: GroupData, unavailable = 
     };
 }
 
+/**
+ * A concept, a head of linked work, or a part that has parts of its own recorded by shaping. A part's tracker
+ * sub-issues name it as their parent but are not its parts, so it remains a build.
+ */
+export const isGroupParent = (item: Item): boolean =>
+    item.kind === 'concept' || (item.flow === 'linked' && (!item.parentId || item.subIssues?.total > 0));
+
 /** One group status for its row, details, build header and desk; shaping cannot mask delivery. */
 export function groupState(parent: Item, data: GroupData, unavailable = false) {
-    const group =
-        parent.kind === 'concept' ||
-        (parent.flow === 'linked' && (!parent.parentId || data.items.some((item) => item.parentId === parent.id)));
-
     const ownsBuild =
         parent.kind !== 'concept' &&
         (parent.linkedPrs?.length ||
@@ -111,7 +114,7 @@ export function groupState(parent: Item, data: GroupData, unavailable = false) {
             (Array.isArray(parent.threads) && parent.threads.some((thread) => thread.purpose === 'build')));
 
     if (
-        !group ||
+        !isGroupParent(parent) ||
         ownsBuild ||
         parent.kind === 'decision' ||
         (!parent.conceptBuild && !parent.releasePlan && !data.items.some((item) => item.parentId === parent.id))

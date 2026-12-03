@@ -932,6 +932,37 @@ test('slices, tracker sub-issues and set-aside parts leave their parent single-f
     assert.equal(flow().get(parent.workId), 'single');
 });
 
+test('a part with tracker sub-issues keeps its own brief approval and counts none of them as parts', async () => {
+    const records = await open();
+    const concept = records.create({ title: 'Concept', repository: REPO, kind: 'concept', status: 'Shaping' });
+    const part = records.createPart({
+        parentId: concept.workId,
+        parentRevision: concept.revision,
+        title: 'Part',
+        repository: REPO,
+        kind: 'build',
+        body: completeBrief('Build it'),
+        blockerIds: [],
+    });
+
+    records.attachTicket(part.workId, part.revision, `${REPO}#1`);
+
+    const child = records.create({ title: 'Child', repository: REPO, kind: 'feature', ticket: `${REPO}#2` });
+
+    records.recordDoubt(part.workId, records.doubtPackage(part.workId).packageDigest, 'Doubt', 'Clean.');
+
+    const tickets = normalizeItems([
+        boardIssue(1, 'List'),
+        rawIssue('I_2', 2, 'List', [], { parent: { ...sliceRef(1, 'OPEN') } }),
+    ]);
+    const items = recordItems(records, tickets, [REPO]);
+    const shown = (id: string) => items.find((item) => item.id === id)!;
+
+    assert.equal(shown(part.workId).briefApproval!.digest, records.displayGate(part.workId).approvalDigest);
+    assert.deepEqual(shown(part.workId).subIssues, { total: 0, completed: 0 });
+    assert.equal(shown(child.workId).parentId, part.workId);
+});
+
 const singleScope = {
     tests: [],
     behaviour: ['Greet the visitor.'],

@@ -691,3 +691,78 @@ test.each([
     expect(summary).toContain('Approval out of date');
     expect(summary).toContain(where);
 });
+
+test.each(['List', 'Done'] as const)(
+    'a build part whose tracker sub-issue is %s asks to approve its own brief and shows as a build',
+    async (status) => {
+        const concept: Item = { ...unbuilt, id: 'concept', kind: 'concept', flow: 'linked', status: 'Shaping' };
+
+        delete concept.briefApproval;
+
+        const part: Item = {
+            ...unbuilt,
+            kind: 'build',
+            flow: 'linked',
+            status: 'Shaping',
+            parentId: concept.id,
+            subIssues: { total: 0, completed: 0 },
+            linkedPrs: [],
+        };
+        const subIssue: Item = {
+            ...unbuilt,
+            id: 'sub-issue',
+            title: 'Sub-issue',
+            kind: 'feature',
+            flow: 'linked',
+            status,
+            state: status === 'Done' ? 'closed' : 'open',
+            parentId: part.id,
+            subIssues: { total: 0, completed: 0 },
+        };
+
+        delete subIssue.briefApproval;
+
+        const data = boardOf(concept, part, subIssue);
+
+        answerReads(data, 'Complete proposed D2 brief.', () => ({ approval }));
+
+        const answerAll = fetchMock.getMockImplementation()!;
+
+        fetchMock.mockImplementation(async (url: string) => {
+            const response: Response = await answerAll(url);
+
+            if (!detailsRead(url)) return response;
+
+            const reply = await response.json();
+
+            reply.details.subTickets = [
+                {
+                    number: 902,
+                    title: 'Sub-issue',
+                    url: 'https://example.com/902',
+                    repo: part.repo,
+                    state: subIssue.state,
+                },
+            ];
+
+            return new Response(JSON.stringify(reply));
+        });
+        await mountPage(data);
+
+        const dialog = await openItem(part.id);
+
+        expect(inspections()).toEqual([['/api/inspect-brief', { itemId: part.id }]]);
+        expect(text(dialog.querySelector('[data-record]'))).toContain('Complete proposed D2 brief.');
+        expect(buttons(dialog, 'Approve brief')[0]!.disabled).toBe(false);
+        expect(buttons(dialog, 'Request changes')[0]!.disabled).toBe(false);
+        expect(dialog.querySelector('[data-steps]')).not.toBeNull();
+        expect(text(dialog)).toContain('No pull request yet');
+        expect(text(dialog)).toContain('Sub-tickets');
+        expect(dialog.querySelector('[data-concept-parts]')).toBeNull();
+        await settle(() => buttons(dialog, 'Approve brief')[0]!.click());
+        expect(posted()).toContainEqual([
+            '/api/approve-brief',
+            { itemId: part.id, requestId: approval.requestId, digest: approval.digest },
+        ]);
+    },
+);

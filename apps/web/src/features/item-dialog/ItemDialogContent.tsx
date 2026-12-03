@@ -1,7 +1,7 @@
 // The item dialog's content: its progress first, then its summary, then the work record and ticket description with the sidebar,
 // followed by access, metadata, earlier threads and comments. Actions stay in its footer.
 
-import { groupProgress, itemName, sameRepo, writeAccessProblem } from '@lar-factory/shared';
+import { groupProgress, isGroupParent, itemName, sameRepo, writeAccessProblem } from '@lar-factory/shared';
 import type { BoardData, Item } from '@lar-factory/shared';
 import { Modal } from '@lar-works/design-system';
 
@@ -9,7 +9,6 @@ import { BriefActions, BriefChangesEditor, BriefProblems } from './BriefReview';
 import { canStopShaping } from './can-stop-shaping';
 import { CompleteReleaseStep } from './CompleteReleaseStep';
 import { ConceptParts, ConceptWork } from './ConceptParts';
-import { isGroupParent } from './group-parent';
 import { ItemAside } from './ItemAside';
 import { ItemComments } from './ItemComments';
 import { ItemDescription } from './ItemDescription';
@@ -83,7 +82,7 @@ export function ItemDialogContent({
     toggleExpanded,
     openPart,
 }: ContentProps) {
-    const group = isGroupParent(item, data.items);
+    const group = isGroupParent(item);
     const progress = groupProgress(item, data.items, useActivityUnavailable());
     const builds = group
         ? partsOf(item, data.items).filter((part) => part.kind === 'build' && !part.item.setAside)

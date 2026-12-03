@@ -103,6 +103,10 @@ test('a board approval reaches desk placement independently of the stored stage'
 
     expect(placementOf(work, { all: [work], unavailable: false }).sections).toContain('desk');
     expect(deskWait(work)).toEqual({ label: 'Approve brief', action: { kind: 'details', label: 'Approve brief' } });
+    expect(deskWait({ ...work, approveAsIs: true })).toEqual({
+        label: 'Approve as is',
+        action: { kind: 'details', label: 'Approve as is' },
+    });
 });
 
 test('S05 dependency acceptance waits require proof and delivery, and vanish when proof is rejected', () => {

@@ -1,18 +1,7 @@
+import { contractDeclarations, names, noOrdering, unordered } from './contract-declarations.ts';
 import { cites } from './review-dependencies.ts';
+import { recordWaits } from './waits.ts';
 import type { WorkRecord, WorkRecords } from './work-records.ts';
-
-/** Contract ownership is explicit. A shared label alone cannot identify which build produces it. */
-function contractDeclarations(brief: string, field: string): string[] {
-    return [...brief.matchAll(new RegExp(`^\\s*(?:-\\s*)?${field}:\\s*(.+)$`, 'gmi'))].flatMap((match) =>
-        [...match[1]!.matchAll(/`([^`]+)`/g)].map((token) => token[1]!),
-    );
-}
-
-function noOrdering(brief: string, reference: string): boolean {
-    return [...brief.matchAll(/^\s*(?:-\s*)?No ordering needed:\s*`([^`]+)`:\s*(\S.*)$/gim)].some(
-        (match) => match[1] === reference && !!match[2]!.trim(),
-    );
-}
 
 /** Only delivery sections and declared references participate; history and incidental prose do not. */
 function deliveryText(brief: string): string {
@@ -29,32 +18,55 @@ function deliveryText(brief: string): string {
         .join('\n');
 }
 
-export function contractReferences(
-    brief: string,
-    candidates: { workId: string; title: string; brief: string }[],
-    ordering = true,
-) {
-    const references = new Set<string>();
+type Candidate = { workId: string; title: string; brief: string };
+/** A Consumes or Parent contract declaration stands whatever the direction; a shared contract or citation doesn't. */
+type ContractMatch = { workId: string; title: string; explicit: boolean; causes: string[] };
+
+/** Each candidate the brief depends on as a contract producer, with what in the brief says so. */
+function contractMatches(brief: string, candidates: Candidate[], ordering = true): ContractMatch[] {
     const text = deliveryText(brief);
-    const consumed = [...contractDeclarations(brief, 'Consumes'), ...contractDeclarations(brief, 'Parent contract')];
+    const consumed = (['Consumes', 'Parent contract'] as const).flatMap((field) =>
+        contractDeclarations(brief, field).map((ref) => ({ field, ref })),
+    );
     const contracts = contractDeclarations(brief, 'Contracts').filter(
-        (name) => !contractDeclarations(brief, 'Produces').includes(name),
+        (name) => !contractDeclarations(brief, 'Produces').includes(name) && (!ordering || !noOrdering(brief, name)),
     );
 
-    for (const candidate of candidates) {
-        const outputs = contractDeclarations(candidate.brief, 'Produces');
+    return candidates
+        .filter((candidate) => !ordering || !unordered(brief, candidate))
+        .flatMap((candidate) => {
+            const outputs = contractDeclarations(candidate.brief, 'Produces');
+            const declarations = consumed
+                .filter(({ ref }) => names(ref, candidate))
+                .map(({ field }) => `its ${field} line`);
+            const causes = [
+                ...declarations,
+                ...contracts.filter((name) => outputs.includes(name)).map((name) => `contract ${name}`),
+            ];
 
-        if (
-            cites(text, candidate.workId, candidate.title) ||
-            consumed.some((ref) => ref === candidate.workId || ref === candidate.title) ||
-            contracts.some((name) => outputs.includes(name) && (!ordering || !noOrdering(brief, name)))
-        ) {
-            if (!ordering || (!noOrdering(brief, candidate.workId) && !noOrdering(brief, candidate.title)))
-                references.add(candidate.workId);
-        }
-    }
+            if (!causes.length && cites(text, candidate.workId, candidate.title))
+                causes.push('a reference in its brief');
 
-    return [...references].sort();
+            return causes.length
+                ? [{ workId: candidate.workId, title: candidate.title, explicit: declarations.length > 0, causes }]
+                : [];
+        });
+}
+
+export function contractReferences(brief: string, candidates: Candidate[], ordering = true): string[] {
+    return [...new Set(contractMatches(brief, candidates, ordering).map((match) => match.workId))].sort();
+}
+
+/** The references left once a match with work that waits on `workId` is dropped, unless declared explicitly. */
+export function upstreamReferences(
+    workId: string,
+    brief: string,
+    candidates: Candidate[],
+    waits: (from: string, to: string) => boolean,
+): string[] {
+    return contractMatches(brief, candidates, false)
+        .filter((match) => match.explicit || !waits(match.workId, workId))
+        .map((match) => match.workId);
 }
 
 export function groupContractReferences(records: WorkRecords, members: WorkRecord[]) {
@@ -62,27 +74,77 @@ export function groupContractReferences(records: WorkRecords, members: WorkRecor
         .list({})
         .filter((r) => !r.setAside && r.kind === 'build')
         .map((r) => ({ workId: r.workId, title: r.title, brief: records.body(r.workId, 'brief') ?? '' }));
+    const waits = recordWaits(records);
     const references = new Map<string, string[]>();
-    const unresolved: { workId: string; reference: string }[] = [];
+    const matches = new Map<string, ContractMatch[]>();
+    const unresolved: { workId: string; reference: string; candidates: string[] }[] = [];
+    const mapped = mapContractReferences(records, records.mapHistory(members[0]!.workId).at(-1)?.text ?? '');
 
     for (const r of members.filter((r) => r.kind === 'build' && !r.setAside)) {
         const brief = records.body(r.workId, 'brief') ?? '';
         const others = candidates.filter((c) => c.workId !== r.workId);
+        const found = contractMatches(brief, others);
 
-        references.set(r.workId, contractReferences(brief, others));
-        for (const ref of contractDeclarations(brief, 'Consumes'))
-            if (!noOrdering(brief, ref) && others.filter((c) => c.workId === ref || c.title === ref).length !== 1)
-                unresolved.push({ workId: r.workId, reference: ref });
+        for (const ref of mapped.get(r.workId) ?? [])
+            if (!found.some((match) => match.workId === ref))
+                found.push({
+                    workId: ref,
+                    title: candidates.find((c) => c.workId === ref)!.title,
+                    explicit: false,
+                    causes: ["a reference in the map's Parts entry"],
+                });
+
+        const kept = found.filter((match) => match.explicit || !waits(match.workId, r.workId));
+
+        matches.set(r.workId, kept);
+        references.set(r.workId, kept.map((match) => match.workId).sort());
+        for (const ref of contractDeclarations(brief, 'Consumes')) {
+            if (noOrdering(brief, ref)) continue;
+
+            const named = others.filter((c) => names(ref, c));
+
+            if (named.length !== 1)
+                unresolved.push({ workId: r.workId, reference: ref, candidates: named.map((c) => c.workId) });
+        }
     }
 
-    for (const [owner, refs] of mapContractReferences(
-        records,
-        records.mapHistory(members[0]!.workId).at(-1)?.text ?? '',
-    )) {
-        if (references.has(owner)) references.set(owner, [...new Set([...references.get(owner)!, ...refs])].sort());
-    }
+    return { references, matches, unresolved, waits };
+}
 
-    return { references, unresolved };
+/** What keeps `work`'s contracts from starting it, with the change that clears each; null when they allow it. `members` starts with the group's root. */
+export function contractRefusal(records: WorkRecords, work: WorkRecord, members: WorkRecord[]): string | null {
+    const { matches, unresolved, waits } = groupContractReferences(records, members);
+    const missing = (matches.get(work.workId) ?? []).filter(
+        (match) => !blockerPath(records, work.workId, match.workId),
+    );
+    const waiting = (match: ContractMatch) => match.explicit && waits(match.workId, work.workId);
+    const listed = (found: ContractMatch[]) =>
+        found.map(({ workId, title, causes }) => `"${title}" (${workId}) for ${causes.join(' and ')}`).join('; ');
+    const unsynced = missing.filter((match) => !waiting(match));
+    const circular = missing.filter(waiting);
+    const reasons = [
+        ...unresolved
+            .filter((ref) => ref.workId === work.workId)
+            .map(({ reference, candidates }) =>
+                candidates.length
+                    ? `consumes "${reference}", which names more than one active build (${candidates.join(', ')}). Put the producer's work ID in that Consumes line, in backticks.`
+                    : `consumes "${reference}", which names no active build. Put the producer's work ID in that Consumes line, in backticks, or add a "No ordering needed:" line to this item's brief with that reference in backticks, then a colon and a reason.`,
+            ),
+        ...(unsynced.length
+            ? [
+                  `needs ${listed(unsynced)}, with no blocker between them. Run lar-work sync-blockers ${members[0]!.workId} --file F, where F is a JSON file of the group's revisions, or add a "No ordering needed:" line to this item's brief for each producer, with its work ID in backticks, then a colon and a reason.`,
+              ]
+            : []),
+        ...(circular.length
+            ? [
+                  `needs ${listed(circular)}, but the producer waits on this item. Remove that Consumes or Parent contract line from this item's brief, or remove the producer's wait.`,
+              ]
+            : []),
+    ];
+
+    return reasons.length
+        ? reasons.map((reason, index) => `${index ? 'It also' : `"${work.title}"`} ${reason}`).join(' ')
+        : null;
 }
 
 /** Parts entries identify the consuming record, never a global free-prose relationship guess. */

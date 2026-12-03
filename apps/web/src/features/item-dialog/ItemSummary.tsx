@@ -7,6 +7,7 @@
 
 import {
     blockedText,
+    isGroupParent,
     staleGateReason,
     itemName,
     openBlockers,
@@ -18,7 +19,6 @@ import { Text } from '@lar-works/design-system';
 
 import { AttachTicket } from './AttachTicket';
 import { CreateTicket } from './CreateTicket';
-import { isGroupParent } from './group-parent';
 import { ItemKindControl } from './ItemKindControl';
 import { approvalAction, type BriefReview } from './useBriefReview';
 import {
@@ -48,7 +48,7 @@ export function ItemSummary({
 }) {
     const data = useBoardStore((state) => state.data);
     const items = data.items;
-    const group = isGroupParent(item, items);
+    const group = isGroupParent(item);
     const parentOnBoard = item.parentId ? items.find((other) => other.id === item.parentId) : undefined;
     const shown = useShownStatus(item);
     const held = !item.setAside && (shown.blocked || openBlockers(item).length > 0);

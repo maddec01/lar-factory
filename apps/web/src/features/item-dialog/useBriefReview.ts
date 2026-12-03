@@ -2,10 +2,10 @@
 // feedback being written. The dialog holds it, so the body, the dock and the footer share one review and unsent feedback
 // outlives a new review or a changed set of briefs.
 
+import { isGroupParent } from '@lar-factory/shared';
 import type { Item, RecordDetails } from '@lar-factory/shared';
 import { useEffect, useEffectEvent, useRef, useState } from 'react';
 
-import { isGroupParent } from './group-parent';
 import { postAction, receive } from '@/services/board/board.service';
 import { forgetItemDetails } from '@/services/items/items.hooks';
 
@@ -36,7 +36,7 @@ interface BriefTarget {
 
 /** A group's parts whose briefs wait: build work, not decisions, that hasn't passed and isn't sent back. */
 export const pendingBriefs = (item: Item, items: readonly Item[]): Item[] =>
-    isGroupParent(item, items)
+    isGroupParent(item)
         ? items.filter(
               (part) =>
                   part.parentId === item.id &&
@@ -70,7 +70,7 @@ function briefTarget(item: Item, items: readonly Item[], record: RecordDetails |
 
     if (parts.length) return { itemId: parts[0]!, workIds: parts, asIs: false };
 
-    return !isGroupParent(item, items) &&
+    return !isGroupParent(item) &&
         record.bodyKind === 'brief' &&
         record.body &&
         !item.briefChangesRequested &&

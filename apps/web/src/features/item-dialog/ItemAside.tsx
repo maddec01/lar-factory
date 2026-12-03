@@ -2,10 +2,9 @@
 // requests.
 
 import type { BoardData, Item } from '@lar-factory/shared';
-import { plural } from '@lar-factory/shared';
+import { isGroupParent, plural } from '@lar-factory/shared';
 import type { ReactNode } from 'react';
 
-import { isGroupParent } from './group-parent';
 import { ItemChecksSection } from './ItemChecks';
 import { ItemRelations } from './ItemRelations';
 import { showsPullRequests, subTicketsInParts, waitsOn } from './Relations';
@@ -100,7 +99,7 @@ export function ItemAside({
                     subTicketsShown={!subTicketsInParts(item, data.items)}
                 />
             )}
-            {relations && showsPullRequests(item, isGroupParent(item, data.items)) && (
+            {relations && showsPullRequests(item, isGroupParent(item)) && (
                 <DetailsSection empty={item.linkedPrs.length ? undefined : <NoPullRequest />}>
                     {item.linkedPrs.length > 0 && (
                         <PrList

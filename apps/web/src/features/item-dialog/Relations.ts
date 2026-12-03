@@ -1,8 +1,8 @@
 // Whether the item dialog has a sidebar, and the work records the item's record waits on, which the sidebar lists.
 
+import { isGroupParent } from '@lar-factory/shared';
 import type { IssueRef, Item } from '@lar-factory/shared';
 
-import { isGroupParent } from './group-parent';
 import { dependenciesOf } from '@/features/items';
 import { partsOf } from '@/features/line';
 import type { ItemDetailsRead } from '@/services/items/items.hooks';
@@ -40,4 +40,4 @@ export const hasRelations = (item: Item, read: ItemDetailsRead, group = false): 
 /** A group whose only parts are its tracker's sub-tickets (such as Azure tasks): its Parts section counts and lists them,
  *  so the sidebar doesn't. */
 export const subTicketsInParts = (item: Item, items: readonly Item[]): boolean =>
-    isGroupParent(item, items) && item.subIssues.total > 0 && !partsOf(item, items).length;
+    isGroupParent(item) && item.subIssues.total > 0 && !partsOf(item, items).length;

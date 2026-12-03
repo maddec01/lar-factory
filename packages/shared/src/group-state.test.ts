@@ -69,3 +69,13 @@ test('paused runs keep active delivery visible and completion requires parent co
     parent.completion = { complete: true, reasons: [] };
     expect(groupState(parent, data)?.word).toBe('Delivered');
 });
+
+test('a part with only tracker sub-issues has no group status, and one with parts recorded by shaping keeps its own', () => {
+    const { parent, data } = group('build');
+
+    parent.parentId = 'concept';
+    parent.subIssues = { total: 0, completed: 0 };
+    expect(groupState(parent, data)).toBeNull();
+    parent.subIssues = { total: 3, completed: 0 };
+    expect(groupState(parent, data)).toMatchObject({ word: '2 builds running · 1 waiting' });
+});

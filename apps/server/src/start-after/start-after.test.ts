@@ -77,6 +77,7 @@ for (const { kind, start, finish } of BLOCKERS) {
             modelsPending: () => false,
             gone: () => false,
             commands: {
+                startRefusal: () => null,
                 start: async (...args: unknown[]) => {
                     started.push(args);
 
@@ -123,6 +124,7 @@ test('an armed start whose item the board does not show stays armed until the re
             modelsPending: () => false,
             gone: armedWorkGone(records, () => list()),
             commands: {
+                startRefusal: () => null,
                 start: async () => ({ status: 200, body: { error: null } }),
                 startBuild: async () => ({ status: 200, body: { error: null } }),
             },
@@ -186,6 +188,7 @@ test('Start after retains authorization across a capacity hold and launches once
         offerModelChoices: () => [],
         modelsPending: () => false,
         commands: {
+            startRefusal: () => null,
             start: async () => {
                 throw Error('A build must use Start build.');
             },
@@ -240,6 +243,7 @@ test("an armed start waits while T3 hasn't listed its instance's models, then st
         offerModelChoices: source.offerModelChoices,
         modelsPending: source.modelsPending,
         commands: {
+            startRefusal: () => null,
             start: async () => ({ status: 200, body: { error: null } }),
             startBuild: async (_id, model) => {
                 started.push(model);
@@ -262,4 +266,76 @@ test("an armed start waits while T3 hasn't listed its instance's models, then st
     await startAfter.startUnblocked();
     assert.deepEqual(started, [LISTED]);
     assert.equal(board.snapshot().armed?.[work.workId], undefined);
+});
+
+test('a Start after error that clears with its cause never arms its decision again until a person does', async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'start-after-clear-'));
+    const records = await openWorkRecords(join(dir, 'work.db'));
+
+    t.onTestFinished(() => {
+        records.close();
+        rmSync(dir, { recursive: true, force: true });
+    });
+
+    const concept = records.create({ title: 'Concept', repository: REPO, kind: 'concept', status: 'Shaping' });
+
+    records.addThread(concept.workId, concept.revision, 'shaper', 'shape');
+
+    const decision = records.createPart({
+        parentId: concept.workId,
+        parentRevision: at(records, concept.workId),
+        title: 'Decision',
+        repository: REPO,
+        kind: 'decision',
+        body: 'Method: grill\nChoose.',
+        blockerIds: [],
+    }).workId;
+    const board = createBoardState({ items: recordItems(records, [], [REPO]), repos: [] } as unknown as BoardData);
+    let reason: string | null = 'Merging.';
+    let starts = 0;
+    const startAfter = createStartAfter({
+        board,
+        records,
+        file: join(dir, 'armed.json'),
+        gone: () => false,
+        offerModelChoices: () => [],
+        modelsPending: () => false,
+        commands: {
+            startRefusal: () => ({ error: reason }),
+            start: async () => {
+                starts++;
+
+                return { status: 409, body: { error: reason }, repeatable: true };
+            },
+            startBuild: async () => ({ status: 200, body: { error: null } }),
+        },
+    });
+    const refresh = async () => {
+        startAfter.recheck();
+        await startAfter.startUnblocked();
+    };
+
+    await startAfter.startUnblocked();
+    assert.deepEqual(board.snapshot().armedErrors, { [decision]: 'Merging.' });
+    reason = 'Another reason.';
+    await refresh();
+    assert.deepEqual(board.snapshot().armedErrors, { [decision]: 'Another reason.' });
+    reason = null;
+    await refresh();
+    await refresh();
+    assert.deepEqual(board.snapshot().armedErrors, {});
+    assert.deepEqual(board.snapshot().armed, {});
+    assert.equal(starts, 1);
+
+    // Start after arms only blocked work, so the person arms it while a blocker is open.
+    const blocker = records.create({ title: 'Blocker', repository: REPO, kind: 'build', status: 'List' }).workId;
+    const reread = () => board.update({ items: recordItems(records, [], [REPO]) });
+
+    records.addBlocker(decision, at(records, decision), blocker);
+    reread();
+    assert.equal(startAfter.arm(decision, undefined).status, 200);
+    records.removeBlocker(decision, at(records, decision), blocker);
+    reread();
+    await refresh();
+    assert.equal(starts, 2);
 });

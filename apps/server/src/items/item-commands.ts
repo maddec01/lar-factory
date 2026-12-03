@@ -114,7 +114,16 @@ import { inspectWorkRecovery } from './work-recovery.ts';
 export interface Reply {
     status: number;
     body: object;
+    /** A start refused before launch by a check of saved records and board state, which `startRefusal` can repeat. */
+    repeatable?: true;
 }
+
+/** A start check's answer whose refusal names a read that failed, not what the read found. */
+type StartCheck = Reply & { unread?: true };
+
+/** Whether `error` says the records couldn't be read or written, rather than what they refuse. */
+const unreadRecords = (error: unknown) =>
+    !(error instanceof WorkRecordError) || ['busy', 'unwritable', 'schema-too-new'].includes(error.code);
 
 export interface ItemCommands {
     proposeOutcomeFix(itemId: string, input: Record<string, unknown>): Promise<Reply>;
@@ -172,6 +181,18 @@ export interface ItemCommands {
     startBuild(itemId: string, model: unknown, quiet?: boolean, source?: BuildStartSource): Promise<Reply>;
     /** Clears the refused or failed start the item shows for `purpose`, on every page. */
     dismissStartError(itemId: string, purpose: unknown): Reply;
+    /**
+     * Why the board itself would refuse this start now, `error` null when it wouldn't; null when the check can't run. It
+     * reads only saved records and board state, and starts nothing.
+     */
+    startRefusal(
+        itemId: string,
+        purpose: StartPurpose,
+        model: unknown,
+        source?: BuildStartSource,
+    ): { error: string | null } | null;
+    /** Repeats the check behind each refusal it can, clearing one that passes and showing a changed reason. */
+    recheckStarts(): void;
     /**
      * Sets List or Queued work aside on this Mac, or work whose Needs you offers it, and leaves its ticket as it is.
      * Archive offers closeTicket separately. The combined action closes before setting work aside.
@@ -306,7 +327,17 @@ const BACK_TO_LIST: Move = {
 };
 
 /** A refused Start ran no t3: one of the repository project's checks failed. */
-type Start = StartResult & { refused?: true };
+type Start = StartResult & {
+    refused?: true;
+    /** Refused from saved records and board state, before T3 was asked to launch. */
+    local?: true;
+};
+
+/** What repeats a start's own check, as the same start would run it. */
+interface RepeatableStart {
+    model: unknown;
+    source: BuildStartSource | undefined;
+}
 
 const GONE = 'That item is no longer on the board.';
 
@@ -464,7 +495,10 @@ export function createItemCommands({
     /** The starts running now, from the press until T3 answers or a check refuses them. */
     const running: Record<StartPurpose, Set<string>> = { shape: new Set(), build: new Set() };
     /** The latest refused or failed start's message, by item id, until it's dismissed or a start runs again. */
-    const failures: Record<StartPurpose, Map<string, string>> = { shape: new Map(), build: new Map() };
+    const failures: Record<StartPurpose, Map<string, { message: string; check?: RepeatableStart }>> = {
+        shape: new Map(),
+        build: new Map(),
+    };
     /** The failed launch intents whose failure was cleared, kept so a restart doesn't show it again. */
     const clearedIntents = new Set(Object.keys((clearedFailuresFile && readJsonRecord(clearedFailuresFile)) ?? {}));
     /** Thread lookups by thread ID: one in flight, or when the next may run. */
@@ -535,7 +569,7 @@ export function createItemCommands({
         };
 
         for (const purpose of START_PURPOSES)
-            for (const [itemId, message] of failures[purpose]) put(itemId, purpose, { phase: 'failed', message });
+            for (const [itemId, { message }] of failures[purpose]) put(itemId, purpose, { phase: 'failed', message });
 
         let intents: LaunchIntent[] = [];
 
@@ -588,7 +622,7 @@ export function createItemCommands({
                     (purpose === 'build' ? ['Ready', 'In progress'] : ['Queued', 'Shaping']).includes(status) &&
                     (!buildPhase || buildPhase === 'plan')
                 )
-                    failures[purpose].set(workId, failure);
+                    failures[purpose].set(workId, { message: failure });
             }
         } catch (err) {
             log(`can't read the failed starts: ${(err as Error).message}`);
@@ -815,6 +849,26 @@ export function createItemCommands({
         return blocked ? withBoard(409, { error: `${blocked}; use Start after to start it then.` }) : null;
     }
 
+    /** The choice the board offers right now for `model`, as only one of those reaches t3 as arguments. */
+    const modelChoice = (model: unknown): ModelChoice | null => findModelChoice(offerModelChoices(), model) ?? null;
+    const modelRefusal = (): StartCheck => ({
+        ...withBoard(422, { error: "That model choice isn't offered. Pick another one." }),
+        // With no choices at all, T3's couldn't be read.
+        ...(!board.snapshot().modelChoices.length && { unread: true as const }),
+    });
+    /** The reply to a refused check, which can run again unless its read failed. */
+    const refusedStart = ({ unread, ...reply }: StartCheck): Reply => (unread ? reply : { ...reply, repeatable: true });
+
+    function azureRefusal(item: Item): Reply | null {
+        try {
+            assertAzureThreadAllowed(item.repo);
+
+            return null;
+        } catch (error) {
+            return withBoard(403, { error: (error as Error).message });
+        }
+    }
+
     /**
      * Runs a start once until its recorded thread stops, keyed in `runs`, on the model choice the
      * board offers now, and records the thread it opened in the board data's `record`. `begin`
@@ -825,29 +879,17 @@ export function createItemCommands({
         record: StartRecord,
         itemId: string,
         model: unknown,
-        begin: (item: Item, choice: ModelChoice | undefined) => Reply | (() => Promise<Start>),
+        begin: (item: Item, choice: ModelChoice | undefined) => StartCheck | (() => Promise<Start>),
     ): Promise<Reply> {
-        // Only a choice the board offers right now reaches t3 as arguments.
-        let choice: ModelChoice | undefined;
+        const choice = model === undefined ? undefined : modelChoice(model);
 
-        if (model !== undefined) {
-            const found = findModelChoice(offerModelChoices(), model);
-
-            if (!found) return withBoard(422, { error: "That model choice isn't offered. Pick another one." });
-
-            choice = found;
-        }
+        if (choice === null) return refusedStart(modelRefusal());
 
         let pending = runs.get(itemId);
         const item = board.find(itemId);
+        const forbidden = item && azureRefusal(item);
 
-        if (item) {
-            try {
-                assertAzureThreadAllowed(item.repo);
-            } catch (error) {
-                return withBoard(403, { error: (error as Error).message });
-            }
-        }
+        if (forbidden) return refusedStart(forbidden);
 
         const previous = pending && finishedStarts.get(pending);
 
@@ -876,7 +918,7 @@ export function createItemCommands({
 
             startStep('board checks');
 
-            if (typeof work !== 'function') return work;
+            if (typeof work !== 'function') return refusedStart(work);
 
             const purpose = PURPOSES[record];
 
@@ -911,9 +953,10 @@ export function createItemCommands({
             pushStarts();
         }
 
-        const { refused, ...result } = await pending;
+        const { refused, local, ...result } = await pending;
+        const status = refused ? 409 : result.uncertain ? 202 : result.error ? 502 : 200;
 
-        return withBoard(refused ? 409 : result.uncertain ? 202 : result.error ? 502 : 200, result);
+        return { ...withBoard(status, result), ...(local && { repeatable: true as const }) };
     }
 
     /**
@@ -924,26 +967,28 @@ export function createItemCommands({
         record: StartRecord,
         itemId: string,
         quiet: boolean,
+        check: RepeatableStart,
         run: () => Promise<Reply>,
     ): Promise<Reply> {
         const purpose = PURPOSES[record];
-        const fail = (error: string) => {
+        const fail = (message: string, repeatable = false) => {
             if (quiet) clearFailure(itemId, purpose);
-            else if (board.find(itemId)) failures[purpose].set(itemId, error);
+            else if (board.find(itemId)) failures[purpose].set(itemId, { message, ...(repeatable && { check }) });
         };
 
         try {
             // One line per Start times each step, from the request reaching the server to T3's answer.
             const answer = await timeStart(run, (steps) => log(`${purpose} start of ${itemId} took ${steps}`));
             const { error, uncertain } = answer.body as Partial<StartResult>;
+            const repeatable = !!error && answer.repeatable;
 
-            if (error && !uncertain) fail(error);
+            if (error && !uncertain) fail(error, repeatable);
             else failures[purpose].delete(itemId);
 
             showStarts();
             board.push();
 
-            return withBoard(answer.status, answer.body);
+            return { ...withBoard(answer.status, answer.body), ...(repeatable && { repeatable }) };
         } catch (error) {
             // The log gets the detail, as every page can read this.
             fail(START_CRASHED);
@@ -1192,6 +1237,28 @@ export function createItemCommands({
         }
     }
 
+    /** What on the work record refuses its launch: Needs you, or a thread that owns the stage. */
+    function launchRefusal(item: Item, record: StartRecord): Start | null {
+        const purpose = PURPOSES[record];
+        const needsYou = needsYouNotice(records!.read(item.id), records!.observations(item.id));
+
+        if (needsYou) return { thread: null, error: `Needs you: ${needsYou.reason}`, refused: true, local: true };
+
+        // A build whose PR closed unmerged starts a replacement, so the thread that opened that PR holds no start.
+        const held =
+            record === 'startedBuilds' && prClosed(item.id) ? null : heldThread(board.find(item.id) ?? item, purpose);
+        const shown = board.snapshot()[record]?.[item.id];
+
+        return held
+            ? {
+                  thread: shown?.threadId === held.threadId ? shown : held,
+                  error: `A thread already owns this item's ${purpose === 'shape' ? 'shaping' : 'build'} stage. Open thread to continue.`,
+                  refused: true,
+                  local: true,
+              }
+            : null;
+    }
+
     /**
      * Starts the item's thread for `record` through `ask`, guarded by its work record: a held or unresolved start answers
      * for it, Needs you and a paused setup refuse it, and a launch intent is on the record before `ask` runs. Without records, `ask` alone.
@@ -1217,24 +1284,9 @@ export function createItemCommands({
 
         if (unresolved) return settle(item, unresolved, projectId);
 
-        const needsYou = needsYouNotice(records.read(item.id), records.observations(item.id));
+        const refusal = recovery ? null : launchRefusal(item, record);
 
-        if (needsYou && !recovery) return { thread: null, error: `Needs you: ${needsYou.reason}`, refused: true };
-
-        // A build whose PR closed unmerged starts a replacement, so the thread that opened that PR holds no start.
-        const held = recovery
-            ? null
-            : record === 'startedBuilds' && prClosed(item.id)
-              ? null
-              : heldThread(board.find(item.id) ?? item, purpose);
-        const shown = board.snapshot()[record]?.[item.id];
-
-        if (held)
-            return {
-                thread: shown?.threadId === held.threadId ? shown : held,
-                error: `A thread already owns this item's ${purpose === 'shape' ? 'shaping' : 'build'} stage. Open thread to continue.`,
-                refused: true,
-            };
+        if (refusal) return refusal;
 
         if (record === 'startedBuilds') {
             preparation ??= { ...buildPreparation(board.snapshot()), recovery };
@@ -1244,7 +1296,13 @@ export function createItemCommands({
 
                 preparation.expectedGateId ??= input.gate.gateId;
             } catch (error) {
-                return { thread: null, error: (error as Error).message, refused: true, hold: true };
+                return {
+                    thread: null,
+                    error: (error as Error).message,
+                    refused: true,
+                    hold: true,
+                    ...(!unreadRecords(error) && { local: true as const }),
+                };
             }
         }
 
@@ -1283,9 +1341,11 @@ export function createItemCommands({
 
         const cleanup = record === 'startedBuilds' ? savedShapingThreadCleanup() : undefined;
         let intent: LaunchIntent;
+        let prepared = false;
 
         try {
             prepare();
+            prepared = true;
             ({ intent } = write(item.id, (revision) =>
                 preparation
                     ? records.prepareBuild(
@@ -1305,7 +1365,14 @@ export function createItemCommands({
         } catch (error) {
             reread();
 
-            return { thread: null, error: (error as Error).message, refused: true, hold: true };
+            // Nothing repeats what prepare does, so only a refusal of the claim after it can clear by itself.
+            return {
+                thread: null,
+                error: (error as Error).message,
+                refused: true,
+                hold: true,
+                ...(prepared && !unreadRecords(error) && { local: true as const }),
+            };
         }
 
         if (intent.buildInput) message += `\n\n${frozenBuildInputMessage(intent.buildInput)}`;
@@ -1775,6 +1842,154 @@ export function createItemCommands({
         return setStatus(parent, 'In progress')?.error ?? null;
     }
 
+    /** Why the board refuses to start the item's shaping thread, from its records and what the board shows. */
+    function shapeRefusal(item: Item): StartCheck | null {
+        const reconciling = reconcileGroupWaits(item, board.snapshot().items);
+        const held =
+            records && !reconciling && ['Queued', 'Shaping'].includes(item.status)
+                ? heldThread(item, PURPOSES.started)
+                : null;
+
+        if (held)
+            return withBoard(409, {
+                thread: held,
+                error: "A thread already owns this item's shaping stage. Open thread to continue.",
+            });
+
+        // A group past shaping starts its parent's thread only to settle a Reconcile group wait.
+        if (item.status !== 'Queued' && !canResumeShaping(item) && !reconciling)
+            return reply(409, {
+                error: `Only Queued items, stopped shaping sessions or groups waiting on Reconcile group can be started; this one is in ${item.status}.`,
+            });
+
+        const busy = busyReason(item.id, 'start');
+
+        if (busy) return withBoard(409, { error: busy });
+
+        const blocked = blockedReply(item);
+
+        if (blocked) return blocked;
+
+        return null;
+    }
+
+    /** Why the board refuses to start the item's build, from its records and what the board shows, else the gate it starts on. */
+    function buildRefusal(
+        item: Item,
+        source: BuildStartSource | undefined,
+    ): StartCheck | { expectedGateId: string | undefined } {
+        const held =
+            records && ['Ready', 'In progress'].includes(item.status) && !prClosed(item.id)
+                ? heldThread(item, PURPOSES.startedBuilds)
+                : null;
+
+        if (held)
+            return withBoard(409, {
+                thread: held,
+                error: "A thread already owns this item's build stage. Open thread to continue.",
+            });
+
+        if (item.status !== 'Ready' && !canRetryBuild(item))
+            return reply(409, {
+                error: `Only Ready items can start a build; this one is in ${item.status}.`,
+            });
+
+        let accessProblem: string | null;
+        let unread = false;
+
+        try {
+            accessProblem =
+                (['push-branch', 'open-pr'] as const)
+                    .map((operation) => writeAccessProblem(item.repo, operation, buildAccessOf(item.repo)))
+                    .find((problem) => problem !== null) ?? null;
+        } catch {
+            accessProblem = 'Could not read repository access. Recheck it in Settings.';
+            unread = true;
+        }
+
+        if (accessProblem)
+            return {
+                ...withBoard(403, { error: accessProblem, hold: true }),
+                ...(unread && { unread: true as const }),
+            };
+
+        const busy = busyReason(item.id, 'start');
+
+        if (busy) return withBoard(409, { error: busy, hold: true });
+
+        if (isOnboarding(board.snapshot(), item.repo))
+            return withBoard(409, { error: WAITS_FOR_ONBOARDING, hold: true });
+
+        const blocked = blockedReply(item);
+
+        if (blocked) return blocked;
+
+        // While T3 can't be read the launch reports any problem, so a retained observation refuses nothing.
+        if (
+            Array.isArray(item.threads) &&
+            item.threads.some((t) => t.purpose === PURPOSES.started && !t.observedAt && isLiveThread(t))
+        )
+            return withBoard(409, { error: LIVE_SHAPING, hold: true });
+
+        let expectedGateId: string | undefined;
+
+        if (
+            records &&
+            !records.launchIntents({ workId: item.id, unresolved: true }).some((intent) => intent.purpose === 'build')
+        ) {
+            try {
+                expectedGateId = records.buildReadiness(item.id, buildPreparation(board.snapshot(), source)).gate
+                    .gateId;
+            } catch (error) {
+                return {
+                    ...withBoard(409, { error: (error as Error).message, hold: true }),
+                    ...(unreadRecords(error) && { unread: true as const }),
+                };
+            }
+        }
+
+        return { expectedGateId };
+    }
+
+    function startRefusal(
+        itemId: string,
+        purpose: StartPurpose,
+        model: unknown,
+        source?: BuildStartSource,
+    ): { error: string | null } | null {
+        const item = board.find(itemId);
+        const record = purpose === 'build' ? 'startedBuilds' : 'started';
+
+        if (!item || running[purpose].has(itemId)) return null;
+
+        const answer = (reply: StartCheck) =>
+            reply.unread ? null : { error: (reply.body as Partial<StartResult>).error ?? null };
+
+        try {
+            if (model !== undefined && !modelChoice(model)) return answer(modelRefusal());
+
+            const forbidden = azureRefusal(item);
+
+            if (forbidden) return answer(forbidden);
+
+            // T3 settles an unresolved launch, not a local check.
+            if (
+                records
+                    ?.launchIntents({ workId: itemId, unresolved: true })
+                    .some((intent) => intent.purpose === purpose)
+            )
+                return null;
+
+            const check = purpose === 'build' ? buildRefusal(item, source) : shapeRefusal(item);
+
+            if (check && 'status' in check) return answer(check);
+
+            return { error: (records && launchRefusal(item, record)?.error) ?? null };
+        } catch {
+            return null;
+        }
+    }
+
     return {
         ...gating,
         recordOutcomeCheck: outcomes.recordOutcomeCheck,
@@ -2150,40 +2365,39 @@ export function createItemCommands({
             return withBoard(200, { error: null });
         },
 
+        startRefusal,
+
+        recheckStarts() {
+            let changed = false;
+
+            for (const purpose of START_PURPOSES)
+                for (const [itemId, { message, check }] of failures[purpose]) {
+                    const found = check && startRefusal(itemId, purpose, check.model, check.source);
+
+                    if (!found || found.error === message) continue;
+
+                    changed = true;
+
+                    if (found.error === null) failures[purpose].delete(itemId);
+                    else failures[purpose].set(itemId, { message: found.error, check: check! });
+                }
+
+            if (changed) pushStarts();
+        },
+
         start: (itemId, model, quiet = false) =>
-            press('started', itemId, quiet, () =>
+            press('started', itemId, quiet, { model, source: undefined }, () =>
                 startOnce(starts, 'started', itemId, model, (item, choice) => {
                     if (records) {
                         reread();
                         item = board.find(itemId) ?? item;
                     }
 
+                    const refusal = shapeRefusal(item);
+
+                    if (refusal) return refusal;
+
                     const reconciling = reconcileGroupWaits(item, board.snapshot().items);
-                    const held =
-                        records && !reconciling && ['Queued', 'Shaping'].includes(item.status)
-                            ? heldThread(item, PURPOSES.started)
-                            : null;
-
-                    if (held)
-                        return withBoard(409, {
-                            thread: held,
-                            error: "A thread already owns this item's shaping stage. Open thread to continue.",
-                        });
-
-                    // A group past shaping starts its parent's thread only to settle a Reconcile group wait.
-                    if (item.status !== 'Queued' && !canResumeShaping(item) && !reconciling)
-                        return reply(409, {
-                            error: `Only Queued items, stopped shaping sessions or groups waiting on Reconcile group can be started; this one is in ${item.status}.`,
-                        });
-
-                    const busy = busyReason(itemId, 'start');
-
-                    if (busy) return withBoard(409, { error: busy });
-
-                    const blocked = blockedReply(item);
-
-                    if (blocked) return blocked;
-
                     const repo = item.repo;
 
                     return async () => {
@@ -2205,6 +2419,7 @@ export function createItemCommands({
                                 thread: null,
                                 error: 'Shaping changed while the thread was starting. Check the updated item.',
                                 refused: true,
+                                local: true,
                             };
                         }
 
@@ -2551,76 +2766,18 @@ export function createItemCommands({
         },
 
         startBuild: (itemId, model, quiet = false, source = { manual: true }) =>
-            press('startedBuilds', itemId, quiet, () =>
+            press('startedBuilds', itemId, quiet, { model, source }, () =>
                 startOnce(buildStarts, 'startedBuilds', itemId, model, (item, choice) => {
                     if (records) {
                         reread();
                         item = board.find(itemId) ?? item;
                     }
 
-                    const held =
-                        records && ['Ready', 'In progress'].includes(item.status) && !prClosed(item.id)
-                            ? heldThread(item, PURPOSES.startedBuilds)
-                            : null;
+                    const readiness = buildRefusal(item, source);
 
-                    if (held)
-                        return withBoard(409, {
-                            thread: held,
-                            error: "A thread already owns this item's build stage. Open thread to continue.",
-                        });
+                    if ('status' in readiness) return readiness;
 
-                    if (item.status !== 'Ready' && !canRetryBuild(item))
-                        return reply(409, {
-                            error: `Only Ready items can start a build; this one is in ${item.status}.`,
-                        });
-
-                    let accessProblem: string | null;
-
-                    try {
-                        accessProblem =
-                            (['push-branch', 'open-pr'] as const)
-                                .map((operation) => writeAccessProblem(item.repo, operation, buildAccessOf(item.repo)))
-                                .find((problem) => problem !== null) ?? null;
-                    } catch {
-                        accessProblem = 'Could not read repository access. Recheck it in Settings.';
-                    }
-
-                    if (accessProblem) return withBoard(403, { error: accessProblem, hold: true });
-
-                    const busy = busyReason(itemId, 'start');
-
-                    if (busy) return withBoard(409, { error: busy, hold: true });
-
-                    if (isOnboarding(board.snapshot(), item.repo))
-                        return withBoard(409, { error: WAITS_FOR_ONBOARDING, hold: true });
-
-                    const blocked = blockedReply(item);
-
-                    if (blocked) return blocked;
-
-                    // While T3 can't be read the launch reports any problem, so a retained observation refuses nothing.
-                    if (
-                        Array.isArray(item.threads) &&
-                        item.threads.some((t) => t.purpose === PURPOSES.started && !t.observedAt && isLiveThread(t))
-                    )
-                        return withBoard(409, { error: LIVE_SHAPING, hold: true });
-
-                    let expectedGateId: string | undefined;
-
-                    if (
-                        records &&
-                        !records
-                            .launchIntents({ workId: item.id, unresolved: true })
-                            .some((intent) => intent.purpose === 'build')
-                    ) {
-                        try {
-                            expectedGateId = records.buildReadiness(item.id, buildPreparation(board.snapshot(), source))
-                                .gate.gateId;
-                        } catch (error) {
-                            return withBoard(409, { error: (error as Error).message, hold: true });
-                        }
-                    }
-
+                    const { expectedGateId } = readiness;
                     const previous = board.snapshot().startedBuilds?.[itemId];
                     const retry =
                         retryBuilds.has(itemId) ||

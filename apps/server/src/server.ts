@@ -848,6 +848,12 @@ async function refreshLocalNow(recordsChanged: boolean) {
     loopTrace.span('local refresh', () => afterLocalRefresh(before, recordsChanged));
 }
 
+/** Clears the start failures whose cause is gone, before anything starts. */
+function recheckStarts(): void {
+    commands.recheckStarts();
+    startAfter.recheck();
+}
+
 function afterLocalRefresh(before: Item[], recordsChanged: boolean): void {
     if (Date.now() - statsReadAt >= LOCAL_STATS_MS && !usageCatchUp?.reading()) askForStats();
 
@@ -859,6 +865,7 @@ function afterLocalRefresh(before: Item[], recordsChanged: boolean): void {
     if (finished) askForStats(true);
 
     runLocal('reconcile starts', () => loopTrace.span('reconcile starts', () => commands.reconcileStarts(after)));
+    runLocal('start failures', () => loopTrace.span('start failures', recheckStarts));
     runLocal('shaping sweep', () => loopTrace.span('shaping sweep', () => sweepShapingThreads?.()));
     // Before the return below, so a build that finished, or a hold that passed, starts the next build with nothing else changed.
     runLocal('auto build', () => loopTrace.span('auto build', () => autoBuildRun.pass()));
@@ -1338,6 +1345,8 @@ async function refresh() {
 
     // PR edits take a gh call or two each, and a start runs t3; the board doesn't wait for them.
     if (read) void syncPrStats(board.snapshot().items);
+
+    if (read) runLocal('start failures', recheckStarts);
 
     if (read) runLocal('start after', () => startAfter.startUnblocked());
 

@@ -26,13 +26,14 @@ import { OpenThread } from './OpenThread';
 import { useOnRow } from './RowContext';
 import { StartEntries } from './StartEntries';
 import { startItem } from './StartItem';
+import { StartProblem } from './StartProblem';
 import type { StartKind } from './StartStore';
 import { PURPOSE, useStart, useStartStore } from './StartStore';
 import { startedThread, useShownStart } from './useShownStart';
-import { closeKeepingFocus, notify } from '@/features/notices';
+import { notify } from '@/features/notices';
 import { useBoardStore } from '@/services/board/board.hooks';
 import { postAction, receive } from '@/services/board/board.service';
-import { ActionError, StartGroup, StartLine, StartNote, StartTag, useButtonKind } from '@/ui/board';
+import { StartGroup, StartNote, StartTag, useButtonKind } from '@/ui/board';
 
 /**
  * Start, a Start button named `label`, or the tag that took its place. `linkedBeside` names a thread Open thread
@@ -247,7 +248,6 @@ export function StartMessage({ item, kind = 'refine' }: { item: Item; kind?: Sta
     const data = useBoardStore((state) => state.data);
     const local = useStart(item.id, kind);
     const server = startProgressOf(data, item.id, PURPOSE[kind]);
-    const el = useRef<HTMLDivElement>(null);
     const uncertain = server?.phase === 'may-have-started';
     const message =
         server?.phase === 'failed' || uncertain
@@ -261,21 +261,18 @@ export function StartMessage({ item, kind = 'refine' }: { item: Item; kind?: Sta
     if (!message) return null;
 
     const id = CSS.escape(item.id);
-    const close = () =>
-        closeKeepingFocus(
-            el.current,
-            () => {
-                if (uncertain) useStartStore.getState().set(item.id, { phase: 'closed' }, kind);
-                else void dismissFailure(item, kind);
-            },
-            [`[data-back-to-list="${id}"]`, `[data-start="${id}"]`, `[data-start-result="${id}"]`],
-        );
 
     return (
-        <StartLine ref={el} {...(uncertain && { tabIndex: -1, 'data-start-result': item.id })}>
-            <ActionError dismissLabel={`Dismiss error for ${ref(item)}`} onDismiss={close}>
-                {message}
-            </ActionError>
-        </StartLine>
+        <StartProblem
+            {...(uncertain && { tabIndex: -1, 'data-start-result': item.id })}
+            next={[`[data-back-to-list="${id}"]`, `[data-start="${id}"]`, `[data-start-result="${id}"]`]}
+            dismissLabel={`Dismiss error for ${ref(item)}`}
+            onDismiss={() => {
+                if (uncertain) useStartStore.getState().set(item.id, { phase: 'closed' }, kind);
+                else void dismissFailure(item, kind);
+            }}
+        >
+            {message}
+        </StartProblem>
     );
 }

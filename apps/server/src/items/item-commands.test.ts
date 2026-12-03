@@ -894,6 +894,80 @@ test('Start writes a launch intent before it asks T3, and records the thread T3 
     );
 });
 
+test('a start refused from local records changes with its reason and clears with its cause, while a T3 failure stays', async () => {
+    const records = await openRecords();
+    const ready = (title: string, brief: string) => {
+        const work = records.create({ title, repository: WEB, kind: 'build', status: 'Ready' });
+
+        records.setBody(work.workId, work.revision, 'brief', brief);
+        approveBuild(records, work.workId);
+
+        return work.workId;
+    };
+    const producer = ready('Role runtime', 'Produces: `role-launch`');
+    const build = ready('Role launch', 'Contracts: `role-launch`');
+    const at = (id: string) => records.read(id).revision;
+    const s = recordedCommands(records, {
+        startAnswer: () => ({ thread: null, error: 'T3 refused the launch.' }),
+    });
+    const refresh = () => {
+        s.reread();
+        s.commands.recheckStarts();
+    };
+    const shown = () => s.board.snapshot().startProgress?.[build]?.build;
+
+    await s.commands.startBuild(build, undefined);
+    refresh();
+    assert.match(JSON.stringify(shown()), /Role launch.*Role runtime.*role-launch.*sync-blockers/);
+
+    records.addBlocker(build, at(build), producer);
+    refresh();
+    assert.match(JSON.stringify(shown()), /Blocked by Role runtime|Start after/);
+
+    records.setBody(producer, at(producer), 'brief', 'Produces nothing.');
+    records.removeBlocker(build, at(build), producer);
+    refresh();
+    assert.equal(shown(), undefined);
+    assert.deepEqual(s.started, []);
+    assert.deepEqual(records.launchIntents({ workId: build }), []);
+
+    await s.commands.startBuild(build, undefined);
+    assert.deepEqual(shown(), { phase: 'failed', message: 'T3 refused the launch.' });
+    refresh();
+    assert.deepEqual(shown(), { phase: 'failed', message: 'T3 refused the launch.' });
+});
+
+test('a start refused as shaping changed mid-launch clears even when the change is undone before the answer', async () => {
+    const records = await openRecords();
+    const { workId } = records.create({ title: 'Prototype', repository: WEB, kind: 'feature', status: 'Shaping' });
+    const at = () => records.read(workId).revision;
+
+    records.addThread(workId, at(), 'old', 'shape');
+
+    let undo = false;
+    const s = recordedCommands(records, {
+        shown: (ids) => ids.map((id) => ({ id, title: 't', state: 'stopped', updated: '2026-10-31T00:00:00Z' })),
+        beforeLaunch: () => {
+            records.update(workId, at(), { status: 'Queued' });
+            undo = true;
+        },
+        deps: {
+            reread: () => {
+                if (undo) records.update(workId, at(), { status: 'Shaping' });
+
+                undo = false;
+                s.reread();
+            },
+        },
+    });
+
+    await s.commands.start(workId, undefined);
+    assert.match(JSON.stringify(s.board.snapshot().startProgress?.[workId]?.shape), /Shaping changed/);
+    s.commands.recheckStarts();
+    assert.equal(s.board.snapshot().startProgress?.[workId]?.shape, undefined);
+    assert.deepEqual(s.started, []);
+});
+
 test('a thread T3 answered live before it showed is checked again once it leaves the list', async () => {
     const records = await openRecords();
     const work = records.create({ title: 'Work', repository: WEB, kind: 'feature', status: 'Queued' });

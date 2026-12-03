@@ -222,6 +222,22 @@ test('a Start that may have run hides Start, Move to the List and Abandon; closi
     expect(footer()).toBeNull();
 });
 
+test('focus inside a start failure moves to Start when it clears by itself', async () => {
+    await mountPage({
+        ...withChoices,
+        startProgress: { I_sample05: { shape: { phase: 'failed', message: 'Held.' } } },
+    });
+    await openItem('I_sample05');
+
+    const dismiss = card().querySelector<HTMLButtonElement>('[data-action-error] button')!;
+
+    dismiss.focus();
+    expect(document.activeElement).toBe(dismiss);
+    await settle(() => push({ ...withChoices, startProgress: {} }));
+    expect(card().querySelector('[data-action-error]')).toBeNull();
+    expect(document.activeElement?.matches('[data-item-dialog] :is([data-back-to-list], [data-start])')).toBe(true);
+});
+
 test.each(['main', 'override'])(
     'Ready at capacity: %s uses Start after unless explicitly starting now',
     async (route) => {

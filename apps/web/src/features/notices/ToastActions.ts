@@ -1,6 +1,7 @@
 // Showing and clearing the toast in each slot, and keeping keyboard focus when a toast or dialog control goes away.
 
 import { clearNotification, showNotification } from '@lar-works/design-system';
+import { useLayoutEffect, type RefObject } from 'react';
 import { flushSync } from 'react-dom';
 
 import type { Toast } from './Toasts';
@@ -23,13 +24,13 @@ const focusFirst = (selectors: string[]) => {
         ?.focus({ preventScroll: true });
 };
 
+/** Whether the element that had focus went; the item dialog's focus trap then catches focus on the dialog itself. */
+const focusLost = () =>
+    document.activeElement === document.body || document.activeElement === document.querySelector(OPEN_ITEM_DIALOG);
+
 /** Moves focus to the first of `selectors` on the page, or in the item dialog while it's open, if something took it away with the element that had it. */
 export function refocus(selectors: string[]): void {
-    // The item dialog's focus trap catches focus on the dialog itself when the element that had it goes.
-    const lost =
-        document.activeElement === document.body || document.activeElement === document.querySelector(OPEN_ITEM_DIALOG);
-
-    if (lost) focusFirst(selectors);
+    if (focusLost()) focusFirst(selectors);
 }
 
 /** Moves focus to the first of `next` that's on the page, or to the fallback. */
@@ -42,6 +43,22 @@ export function closeKeepingFocus(el: Element | null, close: () => void, next: s
     flushSync(close);
 
     if (hadFocus) focusAfterClose(next);
+}
+
+/** Moves focus to the first of `next` that's on the page when the component goes by itself while focus is inside `el`. */
+export function useFocusAfterRemoval(el: RefObject<HTMLElement | null>, next: string[]): void {
+    useLayoutEffect(() => {
+        const node = el.current;
+
+        // Runs while the element is still on the page; the microtask runs once it's gone.
+        return () => {
+            if (!node?.contains(document.activeElement)) return;
+
+            queueMicrotask(() => {
+                if (!node.isConnected && focusLost()) focusAfterClose(next);
+            });
+        };
+    });
 }
 
 /** Shows `toast` in its slot, replacing the one there. */

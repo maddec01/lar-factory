@@ -27,11 +27,12 @@ import { opensOnChecked } from './ModelMenuFocus';
 import { useOnRow } from './RowContext';
 import { StartControl } from './StartControl';
 import { StartEntries } from './StartEntries';
+import { StartProblem } from './StartProblem';
 import type { StartKind } from './StartStore';
-import { closeKeepingFocus, notify, refocus } from '@/features/notices';
+import { notify, refocus } from '@/features/notices';
 import { useBoardStore } from '@/services/board/board.hooks';
 import { postAction, receive } from '@/services/board/board.service';
-import { ActionError, StartAfterButton, StartGroup, StartLine, StartNote, useButtonKind } from '@/ui/board';
+import { StartAfterButton, StartGroup, StartNote, useButtonKind } from '@/ui/board';
 
 /** The open blocker Start after waits for in full, the last one when several are open; null once none is. */
 const startsAfter = (item: Item): string | null => openBlockerRefs(item).at(-1) ?? null;
@@ -258,23 +259,20 @@ export function HeldStartAfter({
 
 /** Why the start the board ran by itself failed; dismissing it clears it on the server. */
 export function StartAfterError({ item, data }: { item: Item; data: BoardData }) {
-    const el = useRef<HTMLDivElement>(null);
     const error = data.armedErrors?.[item.id];
 
     if (!error) return null;
 
     const id = CSS.escape(item.id);
-    const close = () =>
-        closeKeepingFocus(el.current, () => void setArmed(item, null), [
-            `[data-start-after="${id}"]`,
-            `[data-start="${id}"]`,
-        ]);
 
     return (
-        <StartLine ref={el} data-start-after-error={item.id}>
-            <ActionError dismissLabel={`Dismiss Start after error for ${ref(item)}`} onDismiss={close}>
-                Start after failed: {error}
-            </ActionError>
-        </StartLine>
+        <StartProblem
+            data-start-after-error={item.id}
+            next={[`[data-start-after="${id}"]`, `[data-start="${id}"]`]}
+            dismissLabel={`Dismiss Start after error for ${ref(item)}`}
+            onDismiss={() => void setArmed(item, null)}
+        >
+            Start after failed: {error}
+        </StartProblem>
     );
 }

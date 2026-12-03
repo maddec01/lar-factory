@@ -20,6 +20,8 @@ export interface StartAfter {
     arm(itemId: string, model: unknown): Reply;
     /** Disarms the item's start and clears the error its last one left. */
     disarm(itemId: string): Reply;
+    /** Repeats the check behind each error it can, clearing one that passes and showing a changed reason; it starts nothing. */
+    recheck(): void;
     /** Starts every armed part whose blockers have all completed and whose repository is done onboarding; a started or failed one is disarmed. */
     startUnblocked(): Promise<void>;
 }
@@ -29,7 +31,7 @@ export interface StartAfterDeps {
     /** Concept Shape authorizes its follow-on decisions, independently of Auto-build. */
     records?: WorkRecords | null;
     /** Start after passes `quiet`, as it shows a failure itself. */
-    commands: Pick<ItemCommands, 'start' | 'startBuild'>;
+    commands: Pick<ItemCommands, 'start' | 'startBuild' | 'startRefusal'>;
     /** Reads the model choices T3 offers now into the board data. */
     offerModelChoices: () => ModelGroup[];
     /** Whether T3 has yet to report the enabled instance's models. */
@@ -97,6 +99,10 @@ export function createStartAfter({
     const armed = () => board.snapshot().armed ?? {};
     const errors = () => board.snapshot().armedErrors ?? {};
     const starting = new Set<string>();
+    /** The start behind each error whose check can run again. */
+    const checks = new Map<string, { purpose: 'shape' | 'build'; model: unknown }>();
+    /** Items whose error cleared by itself, which never arms them again: only a person's arm does. */
+    const selfCleared = new Set<string>();
     const without = <T>(record: Record<string, T>, key: string) =>
         Object.fromEntries(Object.entries(record).filter(([k]) => k !== key));
     const withBoard = (status: number, body: object): Reply => ({ status, body: { ...body, board: board.snapshot() } });
@@ -127,7 +133,11 @@ export function createStartAfter({
         starting.add(item.id);
 
         try {
-            const { body } = await (item.status === 'Ready'
+            const purpose = item.status === 'Ready' ? 'build' : 'shape';
+
+            checks.delete(item.id);
+
+            const { body, repeatable } = await (item.status === 'Ready'
                 ? commands.startBuild(item.id, model, true, { automatic: true })
                 : commands.start(item.id, model, true));
             const { error, hold } = body as { error?: string | null; hold?: boolean };
@@ -142,6 +152,9 @@ export function createStartAfter({
             if (!error) return log(`started #${item.number} after its wait cleared`);
 
             log(`could not start #${item.number} after its wait cleared: ${error}`);
+
+            if (repeatable) checks.set(item.id, { purpose, model });
+
             board.update({ armedErrors: { ...errors(), [item.id]: error } });
             board.push();
         } finally {
@@ -163,7 +176,8 @@ export function createStartAfter({
                 item.setAside ||
                 item.needsYou ||
                 next[item.id] ||
-                errors()[item.id]
+                errors()[item.id] ||
+                selfCleared.has(item.id)
             )
                 continue;
 
@@ -229,6 +243,8 @@ export function createStartAfter({
 
             const error = save({ ...armed(), [itemId]: entry }, without(errors(), itemId));
 
+            if (!error) selfCleared.delete(itemId);
+
             return withBoard(error ? 500 : 200, { error });
         },
 
@@ -236,6 +252,34 @@ export function createStartAfter({
             const error = save(without(armed(), itemId), without(errors(), itemId));
 
             return withBoard(error ? 500 : 200, { error });
+        },
+
+        recheck() {
+            const next = { ...errors() };
+
+            for (const [itemId, { purpose, model }] of checks) {
+                if (!next[itemId]) {
+                    checks.delete(itemId);
+                    continue;
+                }
+
+                if (starting.has(itemId)) continue;
+
+                const found = commands.startRefusal(itemId, purpose, model, { automatic: true });
+
+                if (!found) continue;
+
+                if (found.error === null) {
+                    delete next[itemId];
+                    checks.delete(itemId);
+                    selfCleared.add(itemId);
+                } else next[itemId] = found.error;
+            }
+
+            if (JSON.stringify(next) === JSON.stringify(errors())) return;
+
+            board.update({ armedErrors: next });
+            board.push();
         },
 
         async startUnblocked() {

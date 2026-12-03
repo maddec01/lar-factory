@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { afterEach, expect, it } from 'vite-plus/test';
+import { afterEach, expect, it, vi } from 'vite-plus/test';
 
 import { openWorkRecords, type WorkRecords } from './work-records.ts';
 
@@ -194,7 +194,7 @@ it('keeps the gate of a brief approved before the upgrade with ordering reasons 
     const upgraded = await openWorkRecords(path);
 
     opened.push({ records: upgraded, dir });
-    expect(upgraded.currentDoubt(client)).toMatchObject({ dependencyVersion: 4, evidence: 'Clean.' });
+    expect(upgraded.currentDoubt(client)).toMatchObject({ dependencyVersion: 5, evidence: 'Clean.' });
     expect(upgraded.gate(client).current).toBe(true);
     expect(upgraded.confirmedScope(client)?.scope).not.toHaveProperty('files');
 });
@@ -226,7 +226,7 @@ it('marks a stale review from before version 4 checked, keeping it and its gate 
     const upgraded = await openWorkRecords(path);
 
     opened.push({ records: upgraded, dir });
-    expect(content()).toEqual({ ...review, dependencyVersion: 4, packageDigest: stale });
+    expect(content()).toEqual({ ...review, dependencyVersion: 5, packageDigest: stale });
     expect(upgraded.currentDoubt(client.workId)).toBeNull();
     expect(upgraded.gate(client.workId).current).toBe(false);
     expect(db.prepare('SELECT review_digest FROM brief_gates WHERE work_id=?').get(client.workId)).toEqual({
@@ -398,3 +398,159 @@ it('requires renewed approval when the consumer Dependency contract changes desp
     );
     expect(records.gate(client.workId)).toMatchObject({ briefDigest, current: false });
 });
+
+it('keeps an approval through edits of work that waits on it, from the save that adds the wait until it is removed', async () => {
+    const { records, api, client } = await fixture();
+    const id = api.workId;
+    const write = (workId: string, text: string) =>
+        records.setBody(workId, records.read(workId).revision, 'brief', text);
+
+    write(client.workId, 'Produces: `public-invite`');
+    records.recordDoubt(id, records.doubtPackage(id).packageDigest, 'Doubt', 'Clean.');
+    records.recordGate(id, records.read(id).revision, {
+        briefDigest: records.gate(id).briefDigest!,
+        approvedBy: 'User',
+        evidence: 'Yes',
+    });
+
+    write(client.workId, `Produces: \`public-invite\`\nNew text.\nBlocked by: \`${id}\``);
+    expect(records.gate(id).current).toBe(true);
+    expect(records.doubtPackage(id).packageDigest).toBe(records.currentDoubt(id)?.packageDigest);
+    write(client.workId, `Produces: \`public-invite\`\nOther text.\nBlocked by: \`${id}\``);
+    expect(records.gate(id).current).toBe(true);
+
+    write(client.workId, 'Produces: `public-invite`\nOther text.');
+    expect(records.currentDoubt(id)).toBeNull();
+    expect(records.gate(id).current).toBe(false);
+});
+
+it('drops a wait read inside a write that failed, as the records were restored', async () => {
+    const { records, concept, api, client } = await fixture();
+    const id = api.workId;
+    const at = (workId: string) => records.read(workId).revision;
+
+    records.setBody(client.workId, at(client.workId), 'brief', 'Produces: `public-invite`');
+    records.recordDoubt(id, records.doubtPackage(id).packageDigest, 'Doubt', 'Clean.');
+    records.recordGate(id, at(id), {
+        briefDigest: records.gate(id).briefDigest!,
+        approvedBy: 'User',
+        evidence: 'Yes',
+    });
+    expect(records.gate(id).current).toBe(true);
+
+    // Changed before the failed write: any later one would move the mark by itself.
+    records.setBody(client.workId, at(client.workId), 'brief', 'Produces: `public-invite`\nNew text.');
+    expect(records.gate(id).current).toBe(false);
+
+    // refreshProjections ends its write with this read.
+    const last = vi.spyOn(records, 'groupProjectionChanges').mockImplementation(() => {
+        expect(records.gate(id).current, 'the producer waits on it').toBe(true);
+        throw new Error('Refused.');
+    });
+    const map = `${records.body(concept.workId, 'map')}\nBlocker: \`${client.workId}\` <- \`${id}\``;
+
+    expect(() =>
+        records.refreshProjections(
+            concept.workId,
+            Object.fromEntries(records.list({}).map((record) => [record.workId, record.revision])),
+            { map, answers: {} },
+        ),
+    ).toThrow('Refused.');
+    last.mockRestore();
+
+    expect(records.gate(id).current).toBe(false);
+});
+
+it('makes a review stale, not unreadable, once retention deletes a producer it read', async () => {
+    const { records, api } = await fixture();
+    const id = api.workId;
+    const at = (workId: string) => records.read(workId).revision;
+    const producer = records.create({ title: 'Outside producer', repository: 'fake/api', kind: 'build' }).workId;
+    const review = () => records.recordDoubt(id, records.doubtPackage(id).packageDigest, 'Doubt', 'Clean.');
+
+    records.setBody(producer, at(producer), 'brief', 'Produces: `public-invite`');
+    records.addBlocker(id, at(id), producer);
+    review();
+    records.recordGate(id, at(id), {
+        briefDigest: records.gate(id).briefDigest!,
+        approvedBy: 'User',
+        evidence: 'Yes',
+    });
+    expect(records.gate(id).current).toBe(true);
+
+    records.removeBlocker(id, at(id), producer);
+    records.setAside(producer, at(producer));
+    expect(records.deleteExpired({ hideAfterDays: 0, deleteAfterDays: 0 }).deleted).toEqual([producer]);
+
+    expect(records.gate(id).current).toBe(false);
+    expect(records.doubtChanges(id)).not.toEqual([]);
+    review();
+    expect(records.currentDoubt(id)).not.toBeNull();
+});
+
+it.each([true, false])(
+    'rebinds a version 4 review that names waiting work only while it is current: %s',
+    async (fresh) => {
+        const { records, api, client } = await fixture();
+        const { dir } = opened.at(-1)!;
+        const path = join(dir, 'records.db');
+        const id = api.workId;
+        const clientBrief = `Produces: \`public-invite\`\nBlocked by: \`${id}\``;
+
+        records.setBody(client.workId, records.read(client.workId).revision, 'brief', clientBrief);
+        records.recordDoubt(id, records.doubtPackage(id).packageDigest, 'Doubt', 'Clean.');
+        records.recordGate(id, records.read(id).revision, {
+            briefDigest: records.gate(id).briefDigest!,
+            approvedBy: 'User',
+            evidence: 'Yes',
+        });
+
+        // Frozen version-4 serialization: the waiting client's contract counted.
+        const source = (workId: string, brief: string) => ({
+            workId,
+            repository: records.read(workId).repository,
+            kind: 'build',
+            brief,
+        });
+        const own = records.doubtPackage(id);
+        const { workId, repository, kind } = source(id, '');
+        const v4 = createHash('sha256')
+            .update(
+                JSON.stringify({
+                    workId: id,
+                    source: {
+                        workId,
+                        repository,
+                        kind,
+                        request: own.source.request,
+                        brief: own.brief,
+                        confirmedScope: null,
+                        dependencies: [],
+                    },
+                    decisions: [],
+                    contracts: fresh ? [source(client.workId, clientBrief)] : [],
+                    dependencies: [],
+                    releaseContracts: [],
+                }),
+            )
+            .digest('hex');
+        const db = new DatabaseSync(path);
+        const review = JSON.parse(
+            String(db.prepare('SELECT content FROM doubt_reviews WHERE work_id=?').get(id)!.content),
+        );
+
+        delete review.contracts;
+        db.prepare('UPDATE doubt_reviews SET content=? WHERE review_id=?').run(
+            JSON.stringify({ ...review, dependencyVersion: 4, packageDigest: v4 }),
+            review.reviewId,
+        );
+        db.prepare('UPDATE brief_gates SET review_digest=? WHERE work_id=?').run(v4, id);
+        db.close();
+
+        const upgraded = await openWorkRecords(path);
+
+        opened.push({ records: upgraded, dir });
+        expect(!!upgraded.currentDoubt(id)).toBe(fresh);
+        expect(upgraded.gate(id).current).toBe(fresh);
+    },
+);

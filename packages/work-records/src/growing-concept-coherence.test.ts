@@ -64,6 +64,38 @@ test('S06 A01: a shared Contracts name orders nothing until one brief declares P
     expect(records.reconcile(g.workId).items.filter((i) => i.kind === 'blocker')).toEqual([]);
 });
 
+test.each(['saved', 'Blocked by', 'Consumes', 'Parent contract', 'map'] as const)(
+    'S06 A01: no blocker is added or asked for from a build to one whose %s wait points at it',
+    async (form) => {
+        const { records, g, part, write, revisions } = await fixture();
+        const a = part('a01 role launch', 'Contracts: `role-launch`\nServes a02.\nBlocked by: none');
+        const b = part('a02 runtime', 'Blocked by: none');
+        const produces = 'Produces: `role-launch`\n';
+
+        if (form === 'map') {
+            write(b.workId, 'brief', produces);
+            write(
+                g.workId,
+                'map',
+                `## Destination\nRoles.\n\n## Parts\n- [build: ${a.workId}] Serves ${b.workId}.\n\n## Order\nBlocker: \`${b.workId}\` <- \`${a.workId}\``,
+            );
+        } else if (form === 'Consumes' || form === 'Parent contract')
+            write(b.workId, 'brief', `${produces}${form}: \`${a.workId}\`\nBlocked by: none`);
+        else write(b.workId, 'brief', `${produces}Blocked by: \`${a.workId}\``);
+
+        if (form === 'saved') records.addBlocker(b.workId, records.read(b.workId).revision, a.workId);
+
+        const asked = () =>
+            records.reconcile(g.workId).items.filter((i) => i.workId === a.workId && i.kind === 'blocker');
+
+        expect(asked()).toEqual([]);
+        records.syncBlockers(g.workId, revisions());
+        expect(records.blockers(a.workId)).toEqual([]);
+        expect(records.blockers(b.workId).map((r) => r.workId)).toEqual([a.workId]);
+        expect(asked()).toEqual([]);
+    },
+);
+
 test('S06 A01: a Consumes line naming no single build holds reconciliation and sync-blockers', async () => {
     const { records, g, part, revisions } = await fixture();
     const consumer = part('b09 fixture', 'Consumes: `missing producer`\nBlocked by: none');

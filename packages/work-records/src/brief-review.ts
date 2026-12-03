@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 
 import { briefScopeClaims, type BriefScope } from './brief-scope.ts';
-import { contractReferences } from './contract-references.ts';
+import { explicitReferences } from './contract-declarations.ts';
+import { contractReferences, upstreamReferences } from './contract-references.ts';
 import { WorkRecordError, type Database } from './database.ts';
 import type { DecisionAnswers } from './decision-answers.ts';
 import type { DependencyRecords } from './dependencies.ts';
@@ -10,6 +11,7 @@ import { storedRelease } from './release-records.ts';
 import { cites, contractText } from './review-dependencies.ts';
 import { reviewChanges, type ProductInputs } from './review-inputs.ts';
 import { storedScope } from './scope-records.ts';
+import { waitDirection, type WaitNode } from './waits.ts';
 import type { WorkRecord } from './work-records.ts';
 
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -38,10 +40,15 @@ function namedWork(brief: string, files: boolean): { files?: string[]; contracts
 
 export interface DoubtReview {
     reviewId: string;
-    dependencyVersion?: 1 | 2 | 3 | 4;
+    dependencyVersion?: 1 | 2 | 3 | 4 | 5;
     productInputs?: ProductInputs;
     /** Own approved inputs, excluding producer contracts that compatibility review may refresh. */
     approvalInputsDigest?: string;
+    /**
+     * Each producer contract the review read, by work ID, so one that now waits on this work can be told apart. Bound to
+     * its package digest, as evidence marked stale under earlier rules must not come back through it.
+     */
+    contracts?: { packageDigest: string; digests: Record<string, string> };
     packageDigest: string;
     identity: string;
     evidence: string;
@@ -49,11 +56,13 @@ export interface DoubtReview {
     ordering?: { otherWorkId: string; reason: string }[];
     recordedAt: string;
 }
-/** How a review recorded before version 4 computed its package digest. */
+/** How a review recorded before version 5 computed its package digest. */
 interface Earlier {
     legacy?: boolean;
     overlapDependencies?: boolean;
     raw?: boolean;
+    /** Version 4 counted contracts of work that waits on this work. */
+    undirected?: boolean;
 }
 interface ReviewSource {
     workId: string;
@@ -102,6 +111,36 @@ export function briefReviewRecords(
     const { db } = database;
     const bodies = db.prepare('SELECT body, markdown, written FROM bodies WHERE work_id = ? ORDER BY body');
     const edges = db.prepare('SELECT blocker_id FROM blockers WHERE work_id = ? ORDER BY blocker_id');
+    const namedBody = db.prepare('SELECT markdown FROM bodies WHERE work_id = ? AND body = ?');
+    const bodyOf = (id: string, name: string) => String(namedBody.get(id, name)?.markdown ?? '');
+    const titleOf = db.prepare('SELECT title FROM work_records WHERE work_id = ?');
+    let graph: { state: string; waits: ReturnType<typeof waitDirection> } | undefined;
+    /** The waits as the records are now, kept until a record changes. */
+    const directed = () => {
+        const state = database.state();
+
+        if (graph?.state === state) return graph.waits;
+
+        const waits = waitDirection({
+            nodes: () =>
+                db
+                    .prepare('SELECT work_id, title, kind, parent_id, set_aside_at FROM work_records')
+                    .all()
+                    .map((row) => ({
+                        workId: String(row.work_id),
+                        title: String(row.title),
+                        kind: row.kind as WaitNode['kind'],
+                        parentId: row.parent_id === null ? null : String(row.parent_id),
+                        setAside: row.set_aside_at !== null,
+                    })),
+            body: bodyOf,
+            blockerIds: (id) => edges.all(id).map((row) => String(row.blocker_id)),
+        });
+
+        graph = { state, waits };
+
+        return waits;
+    };
     const source = (record: WorkRecord, earlier: boolean): ReviewSource => {
         const answer = record.kind === 'decision' ? answers.decisionAnswer(record.workId) : null;
         const content = bodies
@@ -134,15 +173,21 @@ export function briefReviewRecords(
     const buildPackage = (
         workId: string,
         earlier?: Earlier,
-    ): DoubtPackage & { productInputs: ProductInputs; approvalInputsDigest: string } => {
-        const { legacy = false, overlapDependencies = false, raw = false } = earlier ?? {};
+        waits = directed(),
+    ): DoubtPackage & {
+        productInputs: ProductInputs;
+        approvalInputsDigest: string;
+        contracts: Record<string, string>;
+    } => {
+        const { legacy = false, overlapDependencies = false, raw = false, undirected = false } = earlier ?? {};
+        const before4 = !!earlier && !undirected;
         const sources = new Map<string, ReviewSource>();
         const sourceOf = (record: WorkRecord): ReviewSource => {
             const prior = sources.get(record.workId);
 
             if (prior) return prior;
 
-            const value = source(record, !!earlier);
+            const value = source(record, before4);
 
             sources.set(record.workId, value);
 
@@ -174,7 +219,7 @@ export function briefReviewRecords(
         const overlapping: ReviewSource[] = [];
         const fileOverlaps = new Set<string>();
 
-        for (const candidate of earlier ? active : []) {
+        for (const candidate of before4 ? active : []) {
             if (candidate.workId === workId || ['concept', 'decision'].includes(candidate.kind)) continue;
 
             // A linked-work parent describes the group, not an extra delivery changing its children's files.
@@ -242,15 +287,14 @@ export function briefReviewRecords(
         // Keep the broad package for semantic review, but approval depends only on named inputs.
         // Incorporation timestamps, map prose, unrelated answers and sibling Notes are not contracts.
         const referenced = (item: ReviewSource) => cites(brief!, item.workId, item.title);
-        const consumed = contractReferences(
-            brief!,
-            candidates.map((item) => ({
-                workId: item.workId,
-                title: item.title,
-                brief: item.bodies.find((b) => b.body === 'brief')?.markdown ?? '',
-            })),
-            false,
-        );
+        const named = candidates.map((item) => ({
+            workId: item.workId,
+            title: item.title,
+            brief: item.bodies.find((b) => b.body === 'brief')?.markdown ?? '',
+        }));
+        const consumed = earlier
+            ? contractReferences(brief!, named, false)
+            : upstreamReferences(workId, brief!, named, waits);
         const contracts = [
             ...new Map(
                 candidates
@@ -316,7 +360,9 @@ export function briefReviewRecords(
 
         return {
             ...content,
-            packageDigest: digest(legacy ? old : reviewed),
+            // The version keeps a digest stale under earlier rules from matching by chance under these.
+            packageDigest: digest(legacy ? old : earlier ? reviewed : { version: 5, ...reviewed }),
+            contracts: Object.fromEntries(reviewed.contracts.map((item) => [item.workId, digest(item)])),
             approvalInputsDigest: digest({ ...reviewed, contracts: undefined }),
             productInputs: {
                 brief: brief!,
@@ -338,43 +384,95 @@ export function briefReviewRecords(
             },
         };
     };
-    const current = (workId: string): DoubtReview | null => {
+    const latest = (workId: string): DoubtReview | null => {
         const row = db
             .prepare('SELECT content FROM doubt_reviews WHERE work_id = ? ORDER BY rowid DESC LIMIT 1')
             .get(workId);
 
-        if (!row) return null;
-
-        const review = JSON.parse(String(row.content)) as DoubtReview;
-
-        return review.packageDigest === buildPackage(workId).packageDigest ? review : null;
+        return row ? (JSON.parse(String(row.content)) as DoubtReview) : null;
     };
+    /**
+     * The contracts a review read that still count: none of work that has since come to wait on this work. Those of work
+     * retention deleted count, so the review that read them is stale.
+     */
+    const counted = (workId: string, contracts: Record<string, string>, kept: Record<string, string>) => {
+        const waits = directed();
+        const counts = (id: string) => {
+            const title = titleOf.get(id)?.title;
+
+            return (
+                title === undefined ||
+                explicitReferences(bodyOf(workId, 'brief'), [{ workId: id, title: String(title) }]).length > 0 ||
+                !waits(id, workId)
+            );
+        };
+
+        return Object.fromEntries(Object.entries(contracts).filter(([id]) => id in kept || counts(id)));
+    };
+    /**
+     * The package, under the digest of the latest review while that review still covers it: own inputs unchanged, and
+     * every contract it read either unchanged or of work that now waits on this work.
+     */
+    const currentPackage = (workId: string) => {
+        const input = buildPackage(workId);
+        const review = latest(workId);
+
+        if (
+            !review ||
+            review.packageDigest === input.packageDigest ||
+            review.contracts?.packageDigest !== review.packageDigest ||
+            review.approvalInputsDigest !== input.approvalInputsDigest
+        )
+            return input;
+
+        const left = counted(workId, review.contracts.digests, input.contracts);
+
+        return Object.keys(left).length === Object.keys(input.contracts).length &&
+            Object.entries(left).every(([id, value]) => input.contracts[id] === value)
+            ? { ...input, packageDigest: review.packageDigest }
+            : input;
+    };
+    const current = (workId: string): DoubtReview | null => {
+        const review = latest(workId);
+
+        return review && review.packageDigest === currentPackage(workId).packageDigest ? review : null;
+    };
+    /** Version 4 marked its own stale reviews too, so the rules before it never apply to them again. */
+    const earlierRules = (review: DoubtReview): Earlier[] => [
+        { undirected: true },
+        ...(review.dependencyVersion === 4
+            ? []
+            : [{}, { legacy: true }, { overlapDependencies: true, raw: true }, { raw: true }]),
+    ];
 
     // Rebind only reviews still proven current under the previous algorithm. Already stale evidence stays stale.
     const oldReviews = db
         .prepare('SELECT review_id,work_id,content FROM doubt_reviews')
         .all()
-        .filter((row) => JSON.parse(String(row.content)).dependencyVersion !== 4);
+        .filter((row) => JSON.parse(String(row.content)).dependencyVersion !== 5);
 
     if (oldReviews.length)
         database.write(() => {
+            // Rebinding writes only reviews and gates, so one graph serves them all.
+            const waits = directed();
+
             for (const row of oldReviews) {
                 const id = String(row.work_id);
 
                 if (!bodies.all(id).some((b) => b.body === 'brief' && String(b.markdown).trim())) continue;
 
                 const review = JSON.parse(String(row.content)) as DoubtReview;
-                const current = buildPackage(id);
+                const current = buildPackage(id, undefined, waits);
 
                 if (
                     review.packageDigest !== current.packageDigest &&
-                    ![{}, { legacy: true }, { overlapDependencies: true, raw: true }, { raw: true }].some(
-                        (earlier) => review.packageDigest === buildPackage(id, earlier).packageDigest,
+                    !earlierRules(review).some(
+                        (earlier) => review.packageDigest === buildPackage(id, earlier, waits).packageDigest,
                     )
                 ) {
                     // Checked once: its stale digest and inputs stay, so later opens skip it.
                     db.prepare('UPDATE doubt_reviews SET content=? WHERE review_id=?').run(
-                        JSON.stringify({ ...review, dependencyVersion: 4 }),
+                        JSON.stringify({ ...review, dependencyVersion: 5 }),
                         String(row.review_id),
                     );
                     continue;
@@ -383,7 +481,9 @@ export function briefReviewRecords(
                 db.prepare('UPDATE doubt_reviews SET content=? WHERE review_id=?').run(
                     JSON.stringify({
                         ...review,
-                        dependencyVersion: 4,
+                        dependencyVersion: 5,
+                        contracts: { packageDigest: current.packageDigest, digests: current.contracts },
+                        approvalInputsDigest: current.approvalInputsDigest,
                         packageDigest: current.packageDigest,
                         productInputs: current.productInputs,
                     }),
@@ -400,6 +500,8 @@ export function briefReviewRecords(
     // Enrich old evidence only while its entire reviewed package is still proven current.
     // A stale package cannot establish which own inputs were approved.
     database.write(() => {
+        const waits = directed();
+
         for (const row of db.prepare('SELECT review_id,work_id,content FROM doubt_reviews').all()) {
             const review = JSON.parse(String(row.content)) as DoubtReview;
 
@@ -409,7 +511,7 @@ export function briefReviewRecords(
 
             if (!bodies.all(id).some((b) => b.body === 'brief' && String(b.markdown).trim())) continue;
 
-            const input = buildPackage(id);
+            const input = buildPackage(id, undefined, waits);
 
             if (review.packageDigest === input.packageDigest)
                 db.prepare('UPDATE doubt_reviews SET content=? WHERE review_id=?').run(
@@ -422,7 +524,7 @@ export function briefReviewRecords(
     return {
         doubtPackage: (id) =>
             database.read(() => {
-                const { productInputs: _, approvalInputsDigest: __, ...input } = buildPackage(id);
+                const { productInputs: _, approvalInputsDigest: __, contracts: ___, ...input } = currentPackage(id);
 
                 return input;
             }),
@@ -447,23 +549,31 @@ export function briefReviewRecords(
                           .prepare('SELECT content FROM doubt_reviews WHERE work_id=? ORDER BY rowid DESC LIMIT 1')
                           .get(id);
 
-                return row
-                    ? reviewChanges(
-                          (JSON.parse(String(row.content)) as DoubtReview).productInputs,
-                          buildPackage(id).productInputs,
-                      )
-                    : [];
+                if (!row) return [];
+
+                const { productInputs, contracts } = JSON.parse(String(row.content)) as DoubtReview;
+                const input = buildPackage(id);
+                const kept = contracts && counted(id, contracts.digests, input.contracts);
+
+                return reviewChanges(
+                    productInputs && {
+                        ...productInputs,
+                        contracts: productInputs.contracts.filter((item) => !kept || item.workId in kept),
+                    },
+                    input.productInputs,
+                );
             }),
         recordDoubt: (id, packageDigest, identity, evidence) =>
             database.write(() => {
-                const input = buildPackage(id);
+                const input = currentPackage(id);
 
                 if (input.packageDigest !== packageDigest)
                     invalid('The Doubt package changed; rerun Doubt against the current package.');
 
                 const review = {
                     reviewId: randomUUID(),
-                    dependencyVersion: 4 as const,
+                    dependencyVersion: 5 as const,
+                    contracts: { packageDigest, digests: input.contracts },
                     productInputs: input.productInputs,
                     approvalInputsDigest: input.approvalInputsDigest,
                     packageDigest,

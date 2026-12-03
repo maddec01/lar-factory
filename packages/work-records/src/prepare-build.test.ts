@@ -145,13 +145,53 @@ it('refuses a Consumes line that resolves to no build and a consumer without a b
         records.update(build, rev(build), { status: 'Ready' });
     };
 
-    ready('Greeting writer');
+    const writer = ready('Greeting writer');
+
     brief('Consumes: `Missing writer`');
-    expect(() => records.prepareBuild(build, rev(build), capacity)).toThrow('contract sources');
+    expect(() => records.prepareBuild(build, rev(build), capacity)).toThrow(
+        /"Greeting reader" consumes "Missing writer"/,
+    );
     brief('Consumes: `Greeting writer`');
-    expect(() => records.prepareBuild(build, rev(build), capacity)).toThrow('consumer blockers');
+    expect(() => records.prepareBuild(build, rev(build), capacity)).toThrow(
+        `"Greeting reader" needs "Greeting writer" (${writer}) for its Consumes line, with no blocker between them. Run lar-work sync-blockers ${build} --file F, where F is a JSON file of the group's revisions, or`,
+    );
     brief('Consumes: `Missing writer`\nNo ordering needed: `Missing writer`: reads a fixture copy.');
     expect(records.prepareBuild(build, rev(build), capacity).intent.workId).toBe(build);
+});
+
+it('starts an item whose contract or citation names work that waits on it, and refuses only an explicit Consumes', async () => {
+    const { records, rev, ready } = await fixture();
+    const a = ready('Role launch');
+    const b = ready('Role runtime');
+    const middle = ready('Role handoff');
+    const brief = (text: string) => {
+        records.setBody(a, rev(a), 'brief', text);
+        records.recordGate(a, rev(a), {
+            briefDigest: records.gate(a).briefDigest!,
+            approvedBy: 'User',
+            evidence: 'Yes',
+        });
+        records.update(a, rev(a), { status: 'Ready' });
+    };
+    const readiness = () => records.buildReadiness(a, capacity);
+
+    records.setBody(b, rev(b), 'brief', 'Produces: `role-launch`');
+    brief('Contracts: `role-launch`');
+    expect(readiness).toThrow(
+        /^"Role launch" needs "Role runtime" \([^)]+\) for contract role-launch, .*sync-blockers/,
+    );
+
+    // A wait through other work: one declared in a brief, one saved.
+    records.setBody(b, rev(b), 'brief', `Produces: \`role-launch\`\nBlocked by: \`${middle}\``);
+    records.addBlocker(middle, rev(middle), a);
+    expect(readiness).not.toThrow();
+    brief('## What\nServe Role runtime.\nContracts: `role-launch`');
+    expect(readiness).not.toThrow();
+
+    brief(`Consumes: \`${b}\``);
+    expect(readiness).toThrow(
+        /^"Role launch" needs "Role runtime" \([^)]+\) for its Consumes line, but the producer waits on this item\./,
+    );
 });
 
 it('S08 F01: user waits retain the original slot across answers, amendments, handoff and reopen', async () => {

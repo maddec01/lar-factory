@@ -1,7 +1,7 @@
 import { conceptPartStartHolds, type GateEvidence } from '@lar-factory/shared';
 
 import { groupMembers } from './blocker-declarations.ts';
-import { blockerPath, groupContractReferences } from './contract-references.ts';
+import { contractRefusal } from './contract-references.ts';
 import { WorkRecordError } from './database.ts';
 import type { WorkRecords } from './work-records.ts';
 
@@ -61,13 +61,9 @@ export function prepareBuildClaim(records: WorkRecords, workId: string, input: B
 
     while (root.parentId) root = records.read(root.parentId);
 
-    const contracts = groupContractReferences(records, groupMembers(records, root.workId, true));
+    const contracts = contractRefusal(records, work, groupMembers(records, root.workId, true));
 
-    if (
-        contracts.unresolved.some((ref) => ref.workId === workId) ||
-        (contracts.references.get(workId) ?? []).some((producer) => !blockerPath(records, workId, producer))
-    )
-        refuse('Resolve contract sources and consumer blockers before Start build.');
+    if (contracts) refuse(contracts);
 
     if (records.waitingOn(workId).length) refuse('The recorded blockers or Dependencies are not complete.');
 

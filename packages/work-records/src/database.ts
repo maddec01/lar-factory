@@ -55,6 +55,8 @@ export interface Database {
     snapshot<T>(read: () => Promise<T>): Promise<T>;
     /** A mark that moves whenever a connection, this one included, commits a change, so reads apart can tell whether they saw one state. */
     changes(): string;
+    /** A mark that also moves with this connection's uncommitted rows and rollbacks, so a value kept between reads is dropped with either. */
+    state(): string;
     close(): void;
 }
 
@@ -92,7 +94,7 @@ function tooNew(version: number, known: number, path: string): WorkRecordError {
     );
 }
 
-function transaction<T>(db: DatabaseSync, change: () => T): T {
+function transaction<T>(db: DatabaseSync, change: () => T, rolledBack: () => void): T {
     const nested = db.isTransaction;
 
     db.exec(nested ? 'SAVEPOINT lar_write' : 'BEGIN IMMEDIATE');
@@ -109,6 +111,8 @@ function transaction<T>(db: DatabaseSync, change: () => T): T {
 
             if (nested) db.exec('RELEASE lar_write');
         }
+
+        rolledBack();
 
         throw error;
     }
@@ -274,6 +278,8 @@ export async function openDatabase(
     const totalChangesRow = db.prepare('SELECT total_changes() AS rows');
     const rowsWritten = (): number => Number(totalChangesRow.get()?.rows ?? 0);
     let committed = 0;
+    // A rollback restores rows without lowering total_changes().
+    let rollbacks = 0;
 
     return {
         db,
@@ -281,14 +287,17 @@ export async function openDatabase(
             try {
                 const outer = !db.isTransaction;
                 const rowsBefore = rowsWritten();
-                const result = transaction(db, () =>
-                    checked(() => {
-                        const result = change();
+                const result = transaction(
+                    db,
+                    () =>
+                        checked(() => {
+                            const result = change();
 
-                        if (outer && hasWriteJournal) flushWriteJournal(db);
+                            if (outer && hasWriteJournal) flushWriteJournal(db);
 
-                        return result;
-                    }),
+                            return result;
+                        }),
+                    () => rollbacks++,
                 );
 
                 if (outer && rowsWritten() !== rowsBefore) committed++;
@@ -320,6 +329,7 @@ export async function openDatabase(
             }
         },
         changes: () => `${Number(dataVersionRow.get()?.data_version ?? 0)}:${committed}`,
+        state: () => `${Number(dataVersionRow.get()?.data_version ?? 0)}:${rowsWritten()}:${rollbacks}`,
         close: () => db.close(),
     };
 }

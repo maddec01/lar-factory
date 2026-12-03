@@ -2,33 +2,12 @@ import { validateBlockers } from './blocker-graph.ts';
 import { groupContractReferences } from './contract-references.ts';
 import { WorkRecordError, type Database } from './database.ts';
 import { expectRevision } from './record-revision.ts';
+import { declaredBlockers, mapBlockerLines } from './waits.ts';
 import type { WorkRecord, WorkRecords } from './work-records.ts';
 
 const invalid = (message: string): never => {
     throw new WorkRecordError('invalid', message);
 };
-
-/** Legacy free prose must first be normalized by its owner; never guess edges from semantic prose. */
-function declaredBlockers(brief: string): string[] | null {
-    const lines = [...brief.matchAll(/^\s*(?:-\s*)?Blocked by:\s*(.*)$/gim)];
-
-    if (!lines.length) return null;
-
-    if (lines.length !== 1) invalid('Use one Blocked by declaration per brief.');
-
-    const value = lines[0]![1]!.trim();
-
-    if (/^none\.?$/i.test(value)) return [];
-
-    const ids = [...value.matchAll(/`([^`]+)`/g)].map((match) => match[1]!);
-
-    if (!ids.length || value.replace(/`[^`]+`/g, '').replace(/[,\s]/g, ''))
-        invalid('Blocked by must list backtick work IDs or none.');
-
-    if (new Set(ids).size !== ids.length) invalid('Duplicate declared blocker.');
-
-    return ids.sort();
-}
 
 export function groupMembers(records: WorkRecords, id: string, allowSingle = false): WorkRecord[] {
     const root = records.read(id);
@@ -76,25 +55,21 @@ export function blockerDeclarations(records: WorkRecords, id: string) {
 
     const mapped = new Map<string, string[]>();
 
-    for (const line of (records.body(id, 'map') ?? '')
-        .split('\n')
-        .filter((line) => /^\s*(?:-\s*)?Blocker:/i.test(line))) {
-        const match = /^\s*(?:-\s*)?Blocker:\s*`([^`]+)`\s*<-\s*(?:`([^`]+)`|(none))\s*$/i.exec(line);
+    for (const line of mapBlockerLines(records.body(id, 'map') ?? '')) {
+        if (!line) invalid('Use Blocker: backtick consumer ID <- backtick prerequisite ID, or none.');
 
-        if (!match) invalid('Use Blocker: backtick consumer ID <- backtick prerequisite ID, or none.');
-
-        const [, workId, blockerId] = match!;
+        const { workId, blockerId } = line!;
 
         if (!members.some((r) => r.workId === workId))
             invalid(`Map blocker target ${workId} is not active in this group.`);
 
-        const prior = mapped.get(workId!);
+        const prior = mapped.get(workId);
 
         if (prior && (!blockerId || !prior.length)) invalid('Do not combine none with blocker edges.');
 
         if (blockerId && prior?.includes(blockerId)) invalid('Duplicate map blocker edge.');
 
-        mapped.set(workId!, [...(prior ?? []), ...(blockerId ? [blockerId] : [])].sort());
+        mapped.set(workId, [...(prior ?? []), ...(blockerId ? [blockerId] : [])].sort());
     }
     for (const [workId, ids] of mapped) {
         if (declarations.has(workId) && JSON.stringify(declarations.get(workId)) !== JSON.stringify(ids))

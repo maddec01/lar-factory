@@ -14,7 +14,14 @@ import { WorkRecordError, type Database } from './database.ts';
 import { readFactorySettings } from './factory-settings.ts';
 import { resolveTestRuntime } from './project-runtime.ts';
 import { recordRolePhase } from './role-phases.ts';
-import { captureRunSettings, executionSettings, invalidRun, runObject, runText } from './run-settings-input.ts';
+import {
+    captureRunSettings,
+    executionSettings,
+    invalidRun,
+    runObject,
+    runText,
+    selectionOptions,
+} from './run-settings-input.ts';
 import type { WorkRecord } from './work-records.ts';
 
 export interface RunSettingsRecords {
@@ -210,7 +217,15 @@ export function runSettingsRecords(
         startRoleRun: (workId, revision, input) =>
             database.write(() => {
                 expected(workId, revision);
-                runObject(input, ['runId', 'executionId', 'role', 'threadId', 'taskId', 'launchOptions']);
+                runObject(input, [
+                    'runId',
+                    'executionId',
+                    'role',
+                    'threadId',
+                    'taskId',
+                    'launchOptions',
+                    'optionDefaults',
+                ]);
 
                 const executionId = runText(input.executionId);
                 const snapshot = savedRun(database, workId, input.runId);
@@ -246,6 +261,9 @@ export function runSettingsRecords(
                 )
                     invalidRun('Launch options must match the frozen requested settings.');
 
+                const optionDefaults =
+                    input.optionDefaults === undefined ? undefined : selectionOptions(input.optionDefaults);
+
                 const identity = {
                     workId,
                     runId: snapshot.runId,
@@ -254,6 +272,7 @@ export function runSettingsRecords(
                     ...(input.threadId === undefined ? {} : { threadId: runText(input.threadId) }),
                     ...(input.taskId === undefined ? {} : { taskId: runText(input.taskId) }),
                     ...(launchOptions === undefined ? {} : { launchOptions }),
+                    ...(optionDefaults === undefined ? {} : { optionDefaults }),
                 };
                 const old = execution(workId, executionId);
 
@@ -264,7 +283,8 @@ export function runSettingsRecords(
                         ) ||
                         old.threadId !== identity.threadId ||
                         old.taskId !== identity.taskId ||
-                        JSON.stringify(old.launchOptions) !== JSON.stringify(identity.launchOptions)
+                        JSON.stringify(old.launchOptions) !== JSON.stringify(identity.launchOptions) ||
+                        JSON.stringify(old.optionDefaults) !== JSON.stringify(identity.optionDefaults)
                     )
                         invalidRun('An execution ID cannot be reused for another attempt.');
 

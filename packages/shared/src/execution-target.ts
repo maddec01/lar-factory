@@ -6,7 +6,7 @@ export interface ExecutionModel {
     instanceId: string;
     model: string;
     problem?: string;
-    options: { id: string; values: (string | boolean)[] }[];
+    options: { id: string; values: (string | boolean)[]; default?: string | boolean }[];
 }
 
 /** An unsupported request holds; options are never filtered or replaced with defaults. */

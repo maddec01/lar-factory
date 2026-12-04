@@ -124,6 +124,8 @@ export interface RoleRunInput {
     taskId?: string;
     /** Exact capability-resolved delegate options, retained for the command's finish comparison. */
     launchOptions?: ModelSelectionOption[];
+    /** Capability-advertised option defaults for the launched model, retained for finish verification. */
+    optionDefaults?: ModelSelectionOption[];
 }
 
 export interface RoleRunFinish {

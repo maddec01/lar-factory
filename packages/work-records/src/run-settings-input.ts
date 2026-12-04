@@ -1,4 +1,4 @@
-import { isRecord, type ModelSelection } from '@lar-factory/shared';
+import { isRecord, type ModelSelection, type ModelSelectionOption } from '@lar-factory/shared';
 import {
     FACTORY_ROLES,
     THREAD_KINDS,
@@ -34,13 +34,10 @@ export const runObject = (value: unknown, keys: string[]): Record<string, unknow
 
 const digest = (text: string) => createHash('sha256').update(text).digest('hex');
 
-export function executionSettings(value: unknown): ExecutionSettings {
-    const input = runObject(value, ['model', 'effort', 'options']);
-    const model = input.model === null ? null : runObject(input.model, ['instanceId', 'model']);
+export function selectionOptions(value: unknown): ModelSelectionOption[] {
+    if (!Array.isArray(value)) invalidRun('Execution options must be a list.');
 
-    if (!Array.isArray(input.options)) invalidRun('Execution options must be a list.');
-
-    const options = (input.options as unknown[]).map((entry) => {
+    const options = (value as unknown[]).map((entry) => {
         const option = runObject(entry, ['id', 'value']);
 
         if (typeof option.value !== 'string' && typeof option.value !== 'boolean')
@@ -51,6 +48,13 @@ export function executionSettings(value: unknown): ExecutionSettings {
 
     if (new Set(options.map((option) => option.id)).size !== options.length) invalidRun('Duplicate execution option.');
 
+    return options;
+}
+
+export function executionSettings(value: unknown): ExecutionSettings {
+    const input = runObject(value, ['model', 'effort', 'options']);
+    const model = input.model === null ? null : runObject(input.model, ['instanceId', 'model']);
+    const options = selectionOptions(input.options);
     const effort = input.effort === null ? null : runText(input.effort);
 
     if (options.some((option) => ['effort', 'reasoningEffort'].includes(option.id) && option.value !== effort))

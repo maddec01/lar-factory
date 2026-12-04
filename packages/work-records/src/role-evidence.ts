@@ -1,9 +1,11 @@
-import { isRecord } from '@lar-factory/shared';
-import { executionMismatch, executionSettingsOf } from '@lar-factory/shared/execution-target';
+import { isRecord, type ModelSelectionOption } from '@lar-factory/shared';
+import { executionSettingsOf } from '@lar-factory/shared/execution-target';
 import type { ExecutionModel } from '@lar-factory/shared/execution-target';
-import type { RoleRun, RoleRunFinish } from '@lar-factory/shared/run-settings';
+import type { ExecutionSettings, RoleRun, RoleRunFinish } from '@lar-factory/shared/run-settings';
 
 import { executionSettings, runText } from './run-settings-input.ts';
+
+const EFFORT_OPTIONS = new Set(['effort', 'reasoningEffort']);
 
 /** Accept the structured tool payload or its MCP structuredContent envelope, never agent-authored selections. */
 function payload(input: unknown): Record<string, unknown> {
@@ -42,11 +44,115 @@ export function roleCapabilities(input: unknown): ExecutionModel[] {
                     )
                         throw new Error('Invalid T3 capability option.');
 
-                    return { id: runText(option.id), values: option.values as (string | boolean)[] };
+                    const values = option.values as (string | boolean)[];
+                    let fallback: string | boolean | undefined;
+
+                    if (option.default !== undefined && option.default !== null) {
+                        if (
+                            (typeof option.default !== 'string' && typeof option.default !== 'boolean') ||
+                            !values.includes(option.default)
+                        )
+                            throw new Error('Invalid T3 capability option default.');
+
+                        fallback = option.default;
+                    } else if (
+                        values.every((entry) => typeof entry === 'boolean') &&
+                        values.includes(true) &&
+                        values.includes(false)
+                    ) {
+                        fallback = false;
+                    }
+
+                    return {
+                        id: runText(option.id),
+                        values,
+                        ...(fallback !== undefined && { default: fallback }),
+                    };
                 }),
             };
         });
     });
+}
+
+/** Accept only the requested value or saved default for each option, in reported options or as a model suffix. */
+function roleFinishMismatch(
+    attempt: RoleRun,
+    actual: ExecutionSettings,
+    actualOptions: ModelSelectionOption[],
+): string | null {
+    const requested = attempt.requested;
+    const mismatch = () =>
+        `T3 execution mismatch: requested ${JSON.stringify(requested)}; reported ${JSON.stringify(actual)}. Hold this run; do not substitute a model or option.`;
+
+    if (!requested.model || !actual.model || requested.model.instanceId !== actual.model.instanceId) return mismatch();
+
+    const defaults = new Map((attempt.optionDefaults ?? []).map((option) => [option.id, option.value]));
+    const requestedOptions =
+        attempt.launchOptions !== undefined
+            ? new Map(attempt.launchOptions.map((option) => [option.id, option.value]))
+            : new Map(
+                  requested.options
+                      .filter((option) => !EFFORT_OPTIONS.has(option.id))
+                      .map((option) => [option.id, option.value]),
+              );
+    const expected = new Map<string, string | boolean>(defaults);
+
+    if (attempt.launchOptions === undefined && requested.effort !== null) {
+        for (const id of EFFORT_OPTIONS) expected.delete(id);
+    }
+
+    for (const [id, value] of requestedOptions) expected.set(id, value);
+
+    const reported = new Map(actualOptions.map((option) => [option.id, option.value]));
+
+    for (const [id, value] of reported) {
+        if (attempt.launchOptions === undefined && EFFORT_OPTIONS.has(id) && requested.effort !== null) {
+            if (value !== requested.effort) return mismatch();
+
+            continue;
+        }
+
+        if (!expected.has(id) || expected.get(id) !== value) return mismatch();
+    }
+
+    const requestedModel = requested.model.model;
+    const actualModel = actual.model.model;
+    let suffixOptions: Set<string> | null = null;
+
+    if (actualModel !== requestedModel) {
+        suffixOptions = new Set<string>();
+
+        for (const [id, value] of expected) {
+            if (typeof value === 'string' && actualModel === `${requestedModel}-${value}`) suffixOptions.add(id);
+        }
+
+        if (
+            attempt.launchOptions === undefined &&
+            requested.effort !== null &&
+            actualModel === `${requestedModel}-${requested.effort}`
+        ) {
+            suffixOptions.add('effort');
+            suffixOptions.add('reasoningEffort');
+        }
+
+        if (suffixOptions.size === 0) return mismatch();
+    }
+
+    const missingRequested: string[] = [];
+
+    for (const [id] of requestedOptions) {
+        if (!reported.has(id)) missingRequested.push(id);
+    }
+
+    if (attempt.launchOptions === undefined && requested.effort !== null && actual.effort === null)
+        missingRequested.push('effort');
+
+    if (missingRequested.length > 0) {
+        if (!suffixOptions || missingRequested.length > 1 || !suffixOptions.has(missingRequested[0]!))
+            return mismatch();
+    }
+
+    return null;
 }
 
 /** Missing or malformed evidence stays unknown and holds; only T3's terminal result can complete an attempt. */
@@ -63,9 +169,7 @@ export function roleFinish(attempt: RoleRun, input: unknown): RoleRunFinish {
 
         if (!Array.isArray(value.options)) throw new Error('T3 did not report execution options.');
 
-        const effort = value.options.find(
-            (option) => isRecord(option) && ['effort', 'reasoningEffort'].includes(String(option.id)),
-        );
+        const effort = value.options.find((option) => isRecord(option) && EFFORT_OPTIONS.has(String(option.id)));
         const actual = executionSettings({
             model: { instanceId: value.providerInstanceId, model },
             effort: isRecord(effort) ? effort.value : null,
@@ -76,7 +180,7 @@ export function roleFinish(attempt: RoleRun, input: unknown): RoleRunFinish {
             }),
         });
 
-        if (actual.options.filter((option) => ['effort', 'reasoningEffort'].includes(option.id)).length > 1)
+        if (actual.options.filter((option) => EFFORT_OPTIONS.has(option.id)).length > 1)
             throw new Error('T3 reported conflicting effort options.');
 
         report = {
@@ -84,16 +188,7 @@ export function roleFinish(attempt: RoleRun, input: unknown): RoleRunFinish {
             reference: runText(value.taskId),
             actual: executionSettingsOf({ ...actual.model!, options: actual.options }),
         };
-        failure = executionMismatch(attempt.requested, report.actual);
-
-        const sorted = (options: typeof actual.options) =>
-            JSON.stringify([...options].sort((a, b) => a.id.localeCompare(b.id)));
-
-        if (!failure && attempt.launchOptions && sorted(attempt.launchOptions) !== sorted(actual.options))
-            failure = `T3 execution options mismatch: requested ${JSON.stringify(attempt.launchOptions)}; reported ${JSON.stringify(actual.options)}.`;
-
-        if (!failure && attempt.requested.effort !== report.actual.effort)
-            failure = `T3 execution mismatch: requested ${JSON.stringify(attempt.requested)}; reported ${JSON.stringify(report.actual)}.`;
+        failure = roleFinishMismatch(attempt, report.actual, actual.options);
 
         if (!failure && (value.status !== 'completed' || value.hasPendingChildRuns !== false))
             failure = `T3 task ${report.reference} is not finished successfully (${String(value.status)}, pending children: ${String(value.hasPendingChildRuns)}).${detail ? ` ${detail}` : ''}`;

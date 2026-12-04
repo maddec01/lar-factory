@@ -22,7 +22,19 @@ afterEach(() => {
 async function fixture(
     instanceId = 'codex',
     effort: string | null = 'high',
-    { earlier = false, kind = 'build' }: { earlier?: boolean; kind?: 'build' | 'shaping' } = {},
+    {
+        earlier = false,
+        kind = 'build',
+        model = 'configured',
+        options = [],
+        capabilityOptions = [{ id: instanceId === 'claude' ? 'effort' : 'reasoningEffort', values: ['high'] }],
+    }: {
+        earlier?: boolean;
+        kind?: 'build' | 'shaping';
+        model?: string;
+        options?: { id: string; value: string | boolean }[];
+        capabilityOptions?: { id: string; values: (string | boolean)[]; default?: string | boolean }[];
+    } = {},
 ) {
     const dir = mkdtempSync(join(tmpdir(), "lar-role-O'Brien-"));
     const records = await openWorkRecords(workRecordsPath(dir));
@@ -31,7 +43,7 @@ async function fixture(
 
     const settings = defaultFactorySettings();
 
-    settings.threadKinds[kind] = { model: { instanceId, model: 'configured' }, ...(effort && { effort }) };
+    settings.threadKinds[kind] = { model: { instanceId, model }, ...(effort && { effort }) };
     settings.reviewers.push({
         id: 'custom',
         name: 'Custom',
@@ -50,6 +62,7 @@ async function fixture(
     records.snapshotRun(workId, records.read(workId).revision, {
         runId: 'frozen-run',
         kind,
+        ...(options.length > 0 && { projectDefault: { instanceId, model, options } }),
         skills: [],
         packaged: {
             version: 'fixture',
@@ -80,12 +93,7 @@ async function fixture(
                 {
                     providerInstanceId: instanceId,
                     canRunChildTask: true,
-                    models: [
-                        {
-                            id: 'configured',
-                            options: [{ id: instanceId === 'claude' ? 'effort' : 'reasoningEffort', values: ['high'] }],
-                        },
-                    ],
+                    models: [{ id: model, options: capabilityOptions }],
                 },
             ],
         }),
@@ -576,4 +584,112 @@ it('keeps role runtime prompts out of product records after the title line', asy
     expect(args.title).toBe('Explore · Role command fixture');
     expect(() => f.records.setBody(f.workId, before.revision, 'brief', args.task)).toThrow(/product content/i);
     expect(f.records.read(f.workId)).toEqual(before);
+});
+
+it('accepts provider default options and model suffixes while holding on actual mismatches', async () => {
+    const check = async (
+        providerInstanceId: string,
+        model: string,
+        effort: string | null,
+        options: { id: string; value: string | boolean }[],
+        capabilityOptions: { id: string; values: (string | boolean)[]; default?: string | boolean }[],
+        cases: [Record<string, unknown>, 0 | 1][],
+    ) => {
+        const f = await fixture(providerInstanceId, effort, { model, options, capabilityOptions });
+
+        for (const [overrides, status] of cases) {
+            const { clientRequestId } = JSON.parse((await f.launch('planner')).stdout);
+            const result = await f.finish(
+                clientRequestId,
+                reported({ providerInstanceId, model, executedModel: model, options: [], ...overrides }),
+            );
+
+            expect(result.status).toBe(status);
+        }
+    };
+
+    const agCaps = [{ id: 'thought_level', values: ['low', 'medium', 'high'], default: 'high' }];
+    const claudeCaps = [
+        { id: 'effort', values: ['low', 'medium', 'high'], default: 'medium' },
+        { id: 'fastMode', values: [false, true] },
+    ];
+    const codexCaps = [
+        { id: 'reasoningEffort', values: ['low', 'medium', 'high'], default: 'low' },
+        { id: 'serviceTier', values: ['default', 'priority'], default: 'default' },
+    ];
+
+    await check('antigravity', 'gemini-4-neon', null, [], agCaps, [[{ executedModel: 'gemini-4-neon-high' }, 0]]);
+    await check('antigravity', 'gemini-4-neon', null, [{ id: 'thought_level', value: 'low' }], agCaps, [
+        [{ options: [{ id: 'thought_level', value: 'low' }] }, 0],
+        [{ executedModel: 'gemini-4-neon-low' }, 0],
+        [{ executedModel: 'gemini-4-neon-high' }, 1],
+        [{}, 1],
+    ]);
+    await check('claudeAgent', 'claude-opus-5-5', null, [], claudeCaps, [
+        [
+            {
+                options: [
+                    { id: 'effort', value: 'medium' },
+                    { id: 'fastMode', value: false },
+                ],
+            },
+            0,
+        ],
+    ]);
+    await check('claudeAgent', 'claude-opus-5-5', 'high', [], claudeCaps, [
+        [
+            {
+                options: [
+                    { id: 'effort', value: 'high' },
+                    { id: 'fastMode', value: false },
+                ],
+            },
+            0,
+        ],
+        [
+            {
+                options: [
+                    { id: 'effort', value: 'high' },
+                    { id: 'fastMode', value: true },
+                ],
+            },
+            1,
+        ],
+    ]);
+    await check('codex', 'gpt-6.2-sol', null, [], codexCaps, [
+        [
+            {
+                options: [
+                    { id: 'reasoningEffort', value: 'low' },
+                    { id: 'serviceTier', value: 'default' },
+                ],
+            },
+            0,
+        ],
+        [{ executedModel: 'gpt-6.2-astra' }, 1],
+        [{ providerInstanceId: 'other' }, 1],
+        [{ options: [{ id: 'serviceTier', value: 'priority' }] }, 1],
+        [{ options: [{ id: 'unlisted', value: 'default' }] }, 1],
+    ]);
+});
+
+it('keeps exact matching for legacy role runs saved without saved option defaults', async () => {
+    const f = await fixture('antigravity', null, {
+        model: 'gemini-4-neon',
+        capabilityOptions: [{ id: 'thought_level', values: ['low', 'high'], default: 'high' }],
+    });
+    const base = { providerInstanceId: 'antigravity', model: 'gemini-4-neon', options: [] };
+
+    for (const [executionId, executedModel, status] of [
+        ['legacy-exact', 'gemini-4-neon', 0],
+        ['legacy-default', 'gemini-4-neon-high', 1],
+    ] as const) {
+        f.records.startRoleRun(f.workId, f.records.read(f.workId).revision, {
+            runId: 'frozen-run',
+            executionId,
+            role: 'planner',
+            launchOptions: [],
+        });
+        expect((await f.finish(executionId, reported({ ...base, executedModel }))).status).toBe(status);
+    }
 });

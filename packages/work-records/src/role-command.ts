@@ -187,7 +187,14 @@ export async function roleCommand(command: string, args: string[]): Promise<numb
 
             if (!request) throw new Error(`Unknown run role: ${role}.`);
 
-            const selection = executionTarget(request, roleCapabilities(json(values.capabilities!)));
+            const capabilities = roleCapabilities(json(values.capabilities!));
+            const selection = executionTarget(request, capabilities);
+            const capability = capabilities.find(
+                (entry) => entry.instanceId === selection.instanceId && entry.model === selection.model,
+            );
+            const optionDefaults = (capability?.options ?? []).flatMap((option) =>
+                option.default === undefined ? [] : [{ id: option.id, value: option.default }],
+            );
             const reviewer = snapshot.reviewers.find((reviewer) => role === `reviewer:${reviewer.id}`);
             const name = role === 'thread' ? snapshot.kind : role;
             const label = reviewer
@@ -199,7 +206,11 @@ export async function roleCommand(command: string, args: string[]): Promise<numb
                 fullTitle.length > 512 ? `${fullTitle.slice(0, 511).replace(/[\uD800-\uDBFF]$/u, '')}…` : fullTitle;
             const task = `${title}\n\n${preamble(records, snapshot, role, dirname(databasePath))}\n\n${readFileSync(values.task!, 'utf8')}`;
 
-            attempt = records.startRoleRun(workId, revision(), { ...identity, launchOptions: selection.options });
+            attempt = records.startRoleRun(workId, revision(), {
+                ...identity,
+                launchOptions: selection.options,
+                optionDefaults,
+            });
 
             if (attempt.endedAt !== null) throw new Error('This attempt already finished; use a new execution ID.');
 

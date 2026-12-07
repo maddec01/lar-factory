@@ -57,3 +57,55 @@ test("an instance's homePath expands `~`, other drivers are left out, and only v
     assert.deepEqual(settings.priceOverrides, { m: { inputCostPerMillionTokens: 1, outputCostPerMillionTokens: 2 } });
     assert.deepEqual(settings.modelAliases, { a: 'b' });
 });
+
+test('readT3Settings resolves default and configured homes for Pi, OpenCode, Muse and Grok', (t) => {
+    const dir = tempDir(t, 'lar-t3-all-drivers-');
+    const settingsPath = join(dir, 'settings.json');
+
+    writeFileSync(
+        join(dir, 'usage-muse-home-cache-v1.json'),
+        JSON.stringify({ version: 1, entries: { hash1: '/cached/muse-home' } }),
+    );
+    writeFileSync(
+        settingsPath,
+        JSON.stringify({
+            providerInstances: {
+                pi: {
+                    driver: 'pi',
+                    config: { launchArgs: '--session-dir /custom/pi\\ dir/' },
+                    environment: [{ name: 'PI_CODING_AGENT_DIR', value: '~/pi-agent', sensitive: false }],
+                },
+                opencode: {
+                    driver: 'opencode',
+                    environment: [{ name: 'OPENCODE_DATA_DIR', value: '~/oc-a, /var/oc-b', sensitive: false }],
+                },
+                grok: {
+                    driver: 'grok',
+                    environment: [{ name: 'GROK_HOME', value: '~/my-grok', sensitive: false }],
+                },
+            },
+        }),
+    );
+
+    const settings = readT3Settings(settingsPath, '/home');
+
+    assert.deepEqual(settings.instanceHomes.get('pi'), {
+        driver: 'pi',
+        home: '/custom/pi dir/',
+        extraHomes: ['/home/pi-agent/sessions'],
+    });
+    assert.deepEqual(settings.instanceHomes.get('opencode'), {
+        driver: 'opencode',
+        home: '/home/oc-a',
+        extraHomes: ['/var/oc-b'],
+    });
+    assert.deepEqual(settings.instanceHomes.get('muse'), {
+        driver: 'muse',
+        home: '/cached/muse-home',
+        extraHomes: ['/home/.muse'],
+    });
+    assert.deepEqual(settings.instanceHomes.get('grok'), {
+        driver: 'grok',
+        home: '/home/my-grok',
+    });
+});

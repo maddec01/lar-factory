@@ -1,5 +1,7 @@
 import {
     builtinReviewerMode,
+    type ExecutionOverride,
+    type FactoryModelGroup,
     type ReviewerDefinition,
     type ReviewerMode,
     type ReviewerTrigger,
@@ -7,6 +9,7 @@ import {
 import { Fragment } from 'react';
 
 import { builtinReviewer } from './FactoryDraft';
+import { FactoryExecution } from './FactoryExecution';
 import {
     FactoryActions,
     FactoryAction,
@@ -113,6 +116,10 @@ export function FactoryReviewer({
     editing,
     onEdit,
     text,
+    execution,
+    groups,
+    inheritedModel,
+    onExecution,
     onChange,
     onText,
     onDuplicate,
@@ -122,6 +129,10 @@ export function FactoryReviewer({
     editing: boolean;
     onEdit: () => void;
     text: string;
+    execution: ExecutionOverride;
+    groups: FactoryModelGroup[];
+    inheritedModel?: NonNullable<ExecutionOverride['model']>;
+    onExecution: (value: ExecutionOverride) => void;
     onChange: (reviewer: ReviewerDefinition) => void;
     onText: (text: string) => void;
     onDuplicate: () => void;
@@ -139,6 +150,17 @@ export function FactoryReviewer({
             onDuplicate={onDuplicate}
             onRemove={onRemove}
             instructions={text}
+            execution={
+                <FactoryExecution
+                    label={`${reviewer.name} reviewer`}
+                    value={execution}
+                    groups={groups}
+                    inherited="Same as Review"
+                    inheritedModel={inheritedModel}
+                    compact
+                    onChange={onExecution}
+                />
+            }
             mode={
                 <FactoryReviewerMode
                     label={`${reviewer.name} review mode`}

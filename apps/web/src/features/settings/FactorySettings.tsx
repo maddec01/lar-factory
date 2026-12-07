@@ -1,51 +1,27 @@
 import {
-    FACTORY_ROLES,
-    duplicateReviewer,
-    THREAD_KINDS,
     parseFactorySettings,
-    type FactoryRole,
     type FactorySettings,
     type FactorySettingsState,
-    type ThreadKind,
+    type FactoryStage,
 } from '@lar-factory/shared/factory-settings';
 import { Loading, useSettingsDraft } from '@lar-works/design-system';
 import { useEffect, useState } from 'react';
 
-import { instructionText, prepareFactoryDraft } from './FactoryDraft';
-import { FactoryExecution } from './FactoryExecution';
-import { FactoryReviewer } from './FactoryReviewer';
+import { builtinReviewer, describeExecution, overrideCount, prepareFactoryDraft } from './FactoryDraft';
+import { FactoryStageDetail } from './FactoryStageDetail';
 import { readFactorySettings, saveFactorySettings, unreadable } from '@/services/settings/settings.service';
 import {
-    FactoryAction,
-    FactoryModelTable,
-    FactorySettingsGroup,
+    FactoryProcessDiagram,
+    FactoryReviewerChip,
     FactorySettingsLayout,
-    FactorySwitch,
+    FactoryStageNode,
     LoadFailed,
 } from '@/ui/board';
-
-const labels: Record<ThreadKind | (typeof FACTORY_ROLES)[number], string> = {
-    shaping: 'Shaping',
-    concept: 'Concept',
-    decision: 'Decision',
-    build: 'Build',
-    explore: 'Explore',
-    diagnose: 'Diagnose',
-    research: 'Research',
-    prototype: 'Prototype',
-    checks: 'Checks',
-    'domain-docs': 'Domain docs',
-    fixer: 'Fixer',
-    planner: 'Planner',
-    implementer: 'Implementer',
-    approver: 'Approver',
-    'ci-fixer': 'CI fixer',
-    doubt: 'Doubt',
-};
 
 function FactoryEditor({ initial }: { initial: FactorySettingsState }) {
     const [saved, setSaved] = useState(initial);
     const [draft, setDraft] = useState<FactorySettings>(initial.settings);
+    const [selectedStage, setSelectedStage] = useState<FactoryStage>('shaping');
     const [texts, setTexts] = useState<Record<string, string>>({});
     const [editingId, setEditingId] = useState<string | null>(null);
     const [saving, setSaving] = useState(false);
@@ -79,132 +55,84 @@ function FactoryEditor({ initial }: { initial: FactorySettingsState }) {
 
     useSettingsDraft({ dirty, save, reset, error });
 
+    const buildingModel = draft.stages.building?.model;
+    const retroOn = draft.retro !== false;
+    const shapingOverrides = overrideCount(draft, 'shaping');
+    const planningOverrides = overrideCount(draft, 'planning');
+    const buildingOverrides = overrideCount(draft, 'building');
+    const reviewOverrides = overrideCount(draft, 'review');
+
     return (
         <FactorySettingsLayout busy={saving} problem={error ?? saved.problem}>
-            <FactorySettingsGroup title="Builds" description="Saved changes apply to future build runs.">
-                <FactorySwitch
-                    label="Retro"
-                    description="Run a Retro when a build is handed back."
-                    on={draft.retro !== false}
-                    onChange={(retro) => setDraft({ ...draft, retro })}
+            <FactoryProcessDiagram label="Factory process stages">
+                <FactoryStageNode
+                    stage="shaping"
+                    step={1}
+                    title="Shaping"
+                    summary={describeExecution(draft.stages.shaping, 'Project default in T3', saved.models)}
+                    badge={shapingOverrides > 0 ? `${shapingOverrides} custom` : undefined}
+                    selected={selectedStage === 'shaping'}
+                    onSelect={() => setSelectedStage('shaping')}
                 />
-            </FactorySettingsGroup>
-            <FactorySettingsGroup
-                title="Reviewers"
-                description="Code always runs by default. Security, UI and Performance run on trigger. Doubt and the approver remain required."
-                action={
-                    <FactoryAction
-                        onClick={() => {
-                            const id = `custom-${crypto.randomUUID()}`;
-
-                            setDraft({
-                                ...draft,
-                                reviewers: [
-                                    ...draft.reviewers,
-                                    {
-                                        id,
-                                        name: 'New reviewer',
-                                        mode: { kind: 'always' },
-                                        instructions: { kind: 'revision', revision: 1 },
-                                        revisions: [],
-                                    },
-                                ],
-                            });
-                            setTexts({ ...texts, [id]: '' });
-                            setEditingId(id);
-                        }}
-                    >
-                        Add reviewer
-                    </FactoryAction>
-                }
-            >
-                {draft.reviewers.map((reviewer) => (
-                    <FactoryReviewer
-                        key={reviewer.id}
-                        reviewer={reviewer}
-                        editing={editingId === reviewer.id}
-                        onEdit={() => setEditingId(editingId === reviewer.id ? null : reviewer.id)}
-                        text={texts[reviewer.id] ?? instructionText(reviewer, saved.defaults)}
-                        onChange={(next) =>
-                            setDraft({
-                                ...draft,
-                                reviewers: draft.reviewers.map((entry) => (entry.id === next.id ? next : entry)),
-                            })
-                        }
-                        onText={(text) => setTexts({ ...texts, [reviewer.id]: text })}
-                        onDuplicate={() => {
-                            const id = `custom-${crypto.randomUUID()}`;
-
-                            setDraft(
-                                duplicateReviewer(draft, reviewer.id, id, instructionText(reviewer, saved.defaults)),
-                            );
-                            setEditingId(id);
-                        }}
-                        onRemove={() => {
-                            const roleKey: FactoryRole = `reviewer:${reviewer.id}`;
-                            const { [roleKey]: _role, ...roles } = draft.roles;
-                            const { [reviewer.id]: _text, ...rest } = texts;
-
-                            setDraft({
-                                ...draft,
-                                roles,
-                                reviewers: draft.reviewers.filter((entry) => entry.id !== reviewer.id),
-                            });
-                            setTexts(rest);
-                            setEditingId(null);
-                        }}
-                    />
-                ))}
-            </FactorySettingsGroup>
-            <FactorySettingsGroup
-                title="Thread defaults"
-                description="Choose what each kind of thread uses. Project default in T3 preserves today's model and effort choices."
-            >
-                <FactoryModelTable label="Thread defaults" rowHeader="Thread kind">
-                    {THREAD_KINDS.map((kind) => (
-                        <FactoryExecution
-                            key={kind}
-                            label={labels[kind]}
-                            value={draft.threadKinds[kind] ?? {}}
-                            groups={saved.models}
-                            inherited="Project default in T3"
-                            onChange={(value) =>
-                                setDraft({ ...draft, threadKinds: { ...draft.threadKinds, [kind]: value } })
-                            }
+                <FactoryStageNode
+                    stage="planning"
+                    step={2}
+                    title="Planning"
+                    summary={describeExecution(draft.stages.planning, 'Same as Building', saved.models, buildingModel)}
+                    badge={planningOverrides > 0 ? `${planningOverrides} custom` : undefined}
+                    selected={selectedStage === 'planning'}
+                    onSelect={() => setSelectedStage('planning')}
+                />
+                <FactoryStageNode
+                    stage="building"
+                    step={3}
+                    title="Building"
+                    summary={describeExecution(draft.stages.building, 'Project default in T3', saved.models)}
+                    badge={buildingOverrides > 0 ? `${buildingOverrides} custom` : undefined}
+                    selected={selectedStage === 'building'}
+                    onSelect={() => setSelectedStage('building')}
+                />
+                <FactoryStageNode
+                    stage="review"
+                    step={4}
+                    title="Review"
+                    summary={describeExecution(draft.stages.review, 'Same as Building', saved.models, buildingModel)}
+                    badge={reviewOverrides > 0 ? `${reviewOverrides} custom` : undefined}
+                    selected={selectedStage === 'review'}
+                    onSelect={() => setSelectedStage('review')}
+                >
+                    {draft.reviewers.map((reviewer) => (
+                        <FactoryReviewerChip
+                            key={reviewer.id}
+                            name={reviewer.name}
+                            mode={reviewer.mode.kind}
+                            custom={!builtinReviewer(reviewer.id)}
                         />
                     ))}
-                </FactoryModelTable>
-            </FactorySettingsGroup>
-            <FactorySettingsGroup
-                title="Roles"
-                description="Roles use their thread's choices unless overridden here. Saved changes apply to future runs."
-            >
-                <FactoryModelTable label="Roles" rowHeader="Role">
-                    {[
-                        ...(['planner', 'implementer'] as const).map((value) => ({ value, label: labels[value] })),
-                        ...draft.reviewers.map((entry) => ({
-                            value: `reviewer:${entry.id}` as FactoryRole,
-                            label: `${entry.name} reviewer`,
-                        })),
-                        ...(['approver', 'ci-fixer', 'doubt'] as const).map((value) => ({
-                            value,
-                            label: labels[value],
-                        })),
-                        ...FACTORY_ROLES.filter(
-                            (value) => !['planner', 'implementer', 'approver', 'ci-fixer', 'doubt'].includes(value),
-                        ).map((value) => ({ value, label: labels[value] })),
-                    ].map(({ value: role, label }) => (
-                        <FactoryExecution
-                            key={role}
-                            label={label}
-                            value={draft.roles[role] ?? {}}
-                            groups={saved.models}
-                            inherited="Same as its thread"
-                            onChange={(value) => setDraft({ ...draft, roles: { ...draft.roles, [role]: value } })}
-                        />
-                    ))}
-                </FactoryModelTable>
-            </FactorySettingsGroup>
+                </FactoryStageNode>
+                <FactoryStageNode
+                    stage="retro"
+                    step={5}
+                    title="Retro"
+                    summary={retroOn ? 'Uses Building' : 'Skipped'}
+                    badge={retroOn ? 'On' : 'Off'}
+                    selected={selectedStage === 'retro'}
+                    enabled={retroOn}
+                    onSelect={() => setSelectedStage('retro')}
+                />
+            </FactoryProcessDiagram>
+
+            <FactoryStageDetail
+                stage={selectedStage}
+                draft={draft}
+                models={saved.models}
+                defaults={saved.defaults}
+                texts={texts}
+                editingId={editingId}
+                onDraft={setDraft}
+                onTexts={setTexts}
+                onEditId={setEditingId}
+            />
         </FactorySettingsLayout>
     );
 }

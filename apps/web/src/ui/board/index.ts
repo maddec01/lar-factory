@@ -208,11 +208,15 @@ export {
 export { VerifyResult, VerifyEvidence } from './VerifyResult';
 export { SavedRunSection } from './SavedRunSection';
 export {
+    FactoryExecutionFields,
+    FactoryProcessDiagram,
+    FactoryReviewerChip,
     FactoryReviewerMode,
-    FactoryCellChoice,
-    FactoryModelTable,
-    FactoryModelRow,
     FactoryReviewerRow,
+    FactoryStageNode,
+    FactoryStagePanel,
+    FactorySubroleRow,
+    FactorySubroleSection,
 } from './FactorySettingsLists';
 
 export { ConceptBuildRun } from './ConceptBuildRun';

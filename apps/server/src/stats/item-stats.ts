@@ -16,6 +16,7 @@ import type { CodexTurnSelection, ThreadRows, ThreadSession } from '../t3/t3-db.
 import { readT3Settings } from '../t3/t3-settings.ts';
 import type { InstanceHome, T3Settings, TranscriptDriver } from '../t3/t3-settings.ts';
 import { agentTime } from './agent-time.ts';
+import { antigravityRateModel, antigravitySessions } from './antigravity-usage.ts';
 import { codexServiceTier } from './codex-usage.ts';
 import { openCodeSessions } from './opencode-usage.ts';
 import { grokSessions, museSessions, piRateModel, piSessions } from './provider-usage.ts';
@@ -68,10 +69,11 @@ const DISCOVERY: Record<TranscriptDriver, (home: string, trace: ReadTrace) => Pr
     opencode: openCodeSessions,
     muse: museSessions,
     grok: grokSessions,
+    antigravity: antigravitySessions,
 };
 
 const providerRateModel = (provider: UsageProvider, model: string): string | undefined =>
-    provider === 'pi' ? piRateModel(model) : undefined;
+    provider === 'pi' ? piRateModel(model) : provider === 'antigravity' ? antigravityRateModel(model) : undefined;
 
 /** The rate table as last read, kept until the file changes: the document runs to megabytes. */
 let rateTable: { path: string; mtimeMs: number; size: number; rates: RateTable } | undefined;
@@ -236,6 +238,21 @@ async function sessionsToRead(
         if (!source || source.driver !== driver) continue;
 
         const roots = source.extraHomes ? [source.home, ...source.extraHomes] : [source.home];
+
+        if (source.driver === 'antigravity') {
+            const at = `${source.driver}\0${roots.join('\0')}`;
+
+            if (read.has(`${at}\0${session}`)) continue;
+
+            read.add(`${at}\0${session}`);
+
+            let transcripts = discovered.get(at);
+
+            if (!transcripts) discovered.set(at, (transcripts = await antigravitySessions(roots, trace)));
+
+            found.push({ thread, session, transcripts });
+            continue;
+        }
 
         for (const root of roots) {
             const at = `${source.driver}\0${root}`;

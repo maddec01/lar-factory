@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'vite-plus/test';
@@ -83,11 +84,16 @@ test('readT3Settings resolves default and configured homes for Pi, OpenCode, Mus
                     driver: 'grok',
                     environment: [{ name: 'GROK_HOME', value: '~/my-grok', sensitive: false }],
                 },
+                'antigravity-work': {
+                    driver: 'antigravity',
+                    environment: [{ name: 'ANTIGRAVITY_DATA_DIR', value: '~/ag-a, /var/ag-b', sensitive: false }],
+                },
             },
         }),
     );
 
     const settings = readT3Settings(settingsPath, '/home');
+    const hash = (id: string) => createHash('sha256').update(id).digest('hex');
 
     assert.deepEqual(settings.instanceHomes.get('pi'), {
         driver: 'pi',
@@ -107,5 +113,21 @@ test('readT3Settings resolves default and configured homes for Pi, OpenCode, Mus
     assert.deepEqual(settings.instanceHomes.get('grok'), {
         driver: 'grok',
         home: '/home/my-grok',
+    });
+    assert.deepEqual(settings.instanceHomes.get('antigravity'), {
+        driver: 'antigravity',
+        home: '/home/.gemini/antigravity',
+        extraHomes: [
+            '/home/.gemini/antigravity-cli',
+            '/home/.gemini/antigravity-ide',
+            '/home/.gemini/antigravity-backup',
+            '/home/.config/antigravity',
+            join(dir, 'providers', 'antigravity', hash('antigravity'), 'antigravity-acp'),
+        ],
+    });
+    assert.deepEqual(settings.instanceHomes.get('antigravity-work'), {
+        driver: 'antigravity',
+        home: '/home/ag-a',
+        extraHomes: ['/var/ag-b', join(dir, 'providers', 'antigravity', hash('antigravity-work'), 'antigravity-acp')],
     });
 });

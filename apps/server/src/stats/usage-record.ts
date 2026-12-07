@@ -1,7 +1,7 @@
-// One API response's usage, as T3 Code counts it, and the helpers its Claude and
-// Codex record rules share. Ported from pingdotgg/t3code main at
-// f054d1b8018721bd997d99cbb918a7b17bf098a4: packages/provider-core/src/server/usage.ts
-// (`parseTimestampMs`).
+// One API response's usage, as T3 Code counts it, and the helpers its usage
+// drivers share. Ported from pingdotgg/t3code main at
+// 7b89e29a6da8ce2dcb1ee1bb975f8ab0a440bbb6: packages/provider-core/src/server/usage.ts
+// (`UsageRecord`, `tokenCount`, `totalTokens`, `parseTimestampMs`).
 
 /** A record's tokens by category; reasoning is inside output, as T3 has it. */
 export interface UsageTokenTotals {
@@ -14,20 +14,39 @@ export interface UsageTokenTotals {
 
 export type UsageSpeed = 'standard' | 'fast' | 'ultrafast';
 
-/** One API response's usage, as T3's `UsageRecord` for the Claude and Codex providers. */
+export type UsageProvider = 'claude' | 'codex' | 'grok' | 'cursor' | 'opencode' | 'antigravity' | 'pi' | 'muse';
+
+/** One API response's usage, as T3's `UsageRecord`. */
 export interface UsageRecord {
-    provider: 'claude' | 'codex';
+    provider: UsageProvider;
     timestampMs: number;
     model: string;
+    rateModel?: string;
     sessionId: string;
     totals: UsageTokenTotals;
+    /** The part of `totals.cacheCreationTokens` written with a 1-hour TTL. */
+    cacheCreation1hTokens?: number;
     /** The provider's own cost, when the transcript records one. */
     reportedCostUsd: number | null;
     speed: UsageSpeed;
+    /** Number of underlying model requests summed into a turn summary when > 1. */
+    modelCalls?: number;
     /** A Codex turn whose speed tier only T3's own history can tell. */
     unresolvedServiceTierTurnId?: string;
-    /** Claude: `messageId:requestId`. Null when nothing identifies the record, so it is never deduped. */
+    /** Deduplication key across repeated blocks or copied files; null when nothing identifies the record. */
     dedupeKey: string | null;
+}
+
+/** A transcript line's usage records, or empty for a line with none. */
+export type LineParser = (line: string) => readonly UsageRecord[];
+
+export function tokenCount(value: unknown): number {
+    return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.trunc(value) : 0;
+}
+
+/** Total tokens of one record; reasoning is inside output and is not added again. */
+export function recordTokens(totals: UsageTokenTotals): number {
+    return totals.uncachedInputTokens + totals.cachedInputTokens + totals.cacheCreationTokens + totals.outputTokens;
 }
 
 export function parseTimestampMs(value: unknown): number | null {

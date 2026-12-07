@@ -1,12 +1,13 @@
 // Where T3 Code keeps its state, and what item stats read from its settings,
 // read-only. The settings parts follow pingdotgg/t3code main at
 // 7b89e29a6da8ce2dcb1ee1bb975f8ab0a440bbb6: apps/server/src/usage/UsageService.ts,
-// claudeUsageReader, codexUsageReader, piUsageReader, openCodeUsageReader and
-// museUsageReader (with MuseUsageHome's cached homes).
+// claudeUsageReader, codexUsageReader, piUsageReader, openCodeUsageReader,
+// museUsageReader (with MuseUsageHome's cached homes) and AntigravityUsage.
 // Whether T3 Code runs follows main at 1c1050eb7fddeedb80cc624dcd834e2a04377b1c:
 // apps/server/src/serverRuntimeState.ts.
 
 import { isRecord } from '@lar-factory/shared';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 
@@ -98,10 +99,10 @@ export function expandHome(path: string, home: string): string {
     return isAbsolute(path) ? path : resolve(home, path);
 }
 
-// Each built-in non-Antigravity provider driver with local usage history.
-const TRANSCRIPT_DRIVERS = new Set(['claudeAgent', 'codex', 'pi', 'opencode', 'muse', 'grok'] as const);
+// Each built-in provider driver with local usage history.
+const TRANSCRIPT_DRIVERS = new Set(['claudeAgent', 'codex', 'pi', 'opencode', 'muse', 'grok', 'antigravity'] as const);
 
-export type TranscriptDriver = 'claudeAgent' | 'codex' | 'pi' | 'opencode' | 'muse' | 'grok';
+export type TranscriptDriver = 'claudeAgent' | 'codex' | 'pi' | 'opencode' | 'muse' | 'grok' | 'antigravity';
 
 /** A provider instance's local usage storage: its driver, primary home and any extra roots. */
 export interface InstanceHome {
@@ -123,10 +124,11 @@ export interface T3Settings {
 /** T3's settings at `path`, with `~` standing for `home`; as if empty when they can't be read. */
 export function readT3Settings(path: string, home: string): T3Settings {
     const settings = readJsonRecord(path);
-    const museCachedHomes = readMuseCachedHomes(dirname(path));
+    const stateDir = dirname(path);
+    const museCachedHomes = readMuseCachedHomes(stateDir);
 
     return {
-        instanceHomes: instanceHomes(settings?.providerInstances, home, museCachedHomes),
+        instanceHomes: instanceHomes(settings?.providerInstances, home, stateDir, museCachedHomes),
         priceOverrides: priceOverrides(settings?.usagePriceOverrides),
         modelAliases: modelAliases(settings?.usageModelAliases),
     };
@@ -272,9 +274,17 @@ function makeInstanceHome(driver: TranscriptDriver, roots: readonly string[]): I
     return extra.length > 0 ? { driver, home: primary!, extraHomes: extra } : { driver, home: primary! };
 }
 
+function antigravityProfileRoot(stateDir: string, instanceId: string): string {
+    const key = createHash('sha256').update(instanceId).digest('hex');
+
+    return join(stateDir, 'providers', 'antigravity', key, 'antigravity-acp');
+}
+
 function resolveDriverHome(
     driver: TranscriptDriver,
+    instanceId: string,
     home: string,
+    stateDir: string,
     config: Record<string, unknown> | undefined,
     env: Record<string, string>,
     museCachedHomes: readonly string[],
@@ -355,6 +365,23 @@ function resolveDriverHome(
 
             return { driver, home: envHome ? expandHome(envHome, home) : join(home, '.grok') };
         }
+        case 'antigravity': {
+            const configured = env.ANTIGRAVITY_DATA_DIR?.split(',')
+                .map((v) => v.trim())
+                .filter(Boolean)
+                .map((v) => expandHome(v, home));
+            const dataRoots =
+                configured && configured.length > 0
+                    ? configured
+                    : [
+                          ...['antigravity', 'antigravity-cli', 'antigravity-ide', 'antigravity-backup'].map((name) =>
+                              join(home, '.gemini', name),
+                          ),
+                          join(home, '.config', 'antigravity'),
+                      ];
+
+            return makeInstanceHome(driver, [...dataRoots, antigravityProfileRoot(stateDir, instanceId)]);
+        }
     }
 }
 
@@ -365,12 +392,13 @@ function resolveDriverHome(
 function instanceHomes(
     instances: unknown,
     home: string,
+    stateDir: string,
     museCachedHomes: readonly string[],
 ): Map<string, InstanceHome> {
     const homes = new Map<string, InstanceHome>();
 
     for (const driver of TRANSCRIPT_DRIVERS) {
-        homes.set(driver, resolveDriverHome(driver, home, undefined, {}, museCachedHomes));
+        homes.set(driver, resolveDriverHome(driver, driver, home, stateDir, undefined, {}, museCachedHomes));
     }
 
     if (!isRecord(instances)) return homes;
@@ -385,7 +413,7 @@ function instanceHomes(
         const config = isRecord(instance?.config) ? instance.config : undefined;
         const env = instanceEnvironment(instance?.environment);
 
-        homes.set(id, resolveDriverHome(driver, home, config, env, museCachedHomes));
+        homes.set(id, resolveDriverHome(driver, id, home, stateDir, config, env, museCachedHomes));
     }
 
     return homes;

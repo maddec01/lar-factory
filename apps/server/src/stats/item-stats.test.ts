@@ -1,5 +1,6 @@
 import type { ItemStats } from '@lar-factory/shared';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -570,6 +571,109 @@ test('itemStats aggregates Pi, OpenCode, Muse and progressed Claude copies while
         50 * 15e-6 + // Muse
         100 * 3e-6 +
         90 * 15e-6; // Claude merged copy (output 90)
+
+    assert.ok(Math.abs((actual?.costUsd ?? NaN) - expectedCost) < 1e-9, `${actual?.costUsd} is not ${expectedCost}`);
+});
+
+test('itemStats populates Antigravity tokens and API cost with model alias and rate-model resolution', async (t) => {
+    const home = tempDir(t, 'lar-ag-home-');
+    const stateDir = tempDir(t, 'lar-ag-state-');
+    const settingsPath = join(stateDir, 'settings.json');
+    const profileKey = createHash('sha256').update('antigravity').digest('hex');
+    const convDir = join(stateDir, 'providers', 'antigravity', profileKey, 'antigravity-acp', 'conversations');
+
+    mkdirSync(convDir, { recursive: true });
+
+    const varint = (n: number) => {
+        const bytes: number[] = [];
+
+        do {
+            const byte = n % 128;
+
+            n = Math.floor(n / 128);
+            bytes.push(byte + (n > 0 ? 128 : 0));
+        } while (n > 0);
+
+        return bytes;
+    };
+    const protoNumber = (field: number, value: number) => [...varint(field * 8), ...varint(value)];
+    const protoBytes = (field: number, bytes: readonly number[]) => {
+        const encoded = protoNumber(field, bytes.length);
+
+        encoded[0] = encoded[0]! + 2;
+
+        return [...encoded, ...bytes];
+    };
+    const protoText = (field: number, value: string) => protoBytes(field, [...Buffer.from(value)]);
+
+    // Antigravity DB under T3's managed profile dir: model ID 1537 -> gemini-pro-orchestrator-neon
+    // (aliased via usageModelAliases -> gemini-3-flash-high -> antigravityRateModel -> gemini-3-flash-preview).
+    const agDb = new DatabaseSync(join(convDir, 'ag-sess-1.db'));
+
+    agDb.exec('CREATE TABLE gen_metadata (idx INTEGER, data BLOB)');
+    agDb.prepare('INSERT INTO gen_metadata VALUES (?, ?)').run(
+        0,
+        new Uint8Array(
+            protoBytes(1, [
+                ...protoNumber(3, 1537),
+                ...protoBytes(4, [
+                    ...protoNumber(2, 1_000), // uncachedInputTokens
+                    ...protoNumber(5, 500), // cachedInputTokens
+                    ...protoNumber(3, 200), // outputTokens
+                    ...protoText(11, 'ag-resp-1'),
+                ]),
+                ...protoBytes(9, protoBytes(4, protoNumber(1, 1_780_000_000))),
+            ]),
+        ),
+    );
+    agDb.close();
+
+    // Corrupt sibling DB must fail soft without affecting the valid session or Claude stats.
+    writeFileSync(join(convDir, 'corrupt-ag.db'), 'broken');
+
+    claudeHome(
+        t,
+        { 'claude-ag-coexist': { main: [assistant('m1', 100, 0, 0, 50, 'claude-sonnet-4-5')] } },
+        join(home, '.claude'),
+    );
+    writeFileSync(
+        settingsPath,
+        JSON.stringify({
+            usageModelAliases: {
+                'gemini-pro-orchestrator-neon': 'gemini-3-flash-high',
+            },
+        }),
+    );
+
+    const db = statsDb(t, [
+        {
+            id: 't-ag',
+            messages: [`Build ${REPO}#105`],
+            sessions: [
+                { driver: 'antigravity', instance: 'antigravity', session: 'ag-sess-1' },
+                { driver: 'claudeAgent', instance: 'claudeAgent', session: 'claude-ag-coexist' },
+            ],
+            turns: [turn('t-ag-1')],
+        },
+    ]);
+    const rates = usageRates(t, {
+        'gemini-3-flash-preview': {
+            input_cost_per_token: 0.5e-6,
+            cache_read_input_token_cost: 0.1e-6,
+            output_cost_per_token: 3e-6,
+        },
+        'claude-sonnet-4-5': {
+            input_cost_per_token: 3e-6,
+            output_cost_per_token: 15e-6,
+        },
+    });
+    const stats = await reader(db, { home, settings: settingsPath, rates });
+    const actual = stats(REPO, 105);
+
+    // Antigravity: 1000 + 500 + 200 = 1700; Claude: 100 + 50 = 150.
+    assert.equal(actual?.tokens, 1_850);
+
+    const expectedCost = 1_000 * 0.5e-6 + 500 * 0.1e-6 + 200 * 3e-6 + 100 * 3e-6 + 50 * 15e-6;
 
     assert.ok(Math.abs((actual?.costUsd ?? NaN) - expectedCost) < 1e-9, `${actual?.costUsd} is not ${expectedCost}`);
 });

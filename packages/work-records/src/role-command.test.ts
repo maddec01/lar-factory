@@ -619,6 +619,20 @@ it('accepts provider default options and model suffixes while holding on actual 
     ];
 
     await check('antigravity', 'gemini-4-neon', null, [], agCaps, [[{ executedModel: 'gemini-4-neon-high' }, 0]]);
+    await check('antigravity', 'gemini-4-neon', 'medium', [], agCaps, [
+        [{ options: [{ id: 'thought_level', value: 'medium' }] }, 0],
+        [{ executedModel: 'gemini-4-neon-medium' }, 0],
+        [{ options: [{ id: 'thought_level', value: 'high' }] }, 1],
+        [
+            {
+                options: [
+                    { id: 'thought_level', value: 'medium' },
+                    { id: 'effort', value: 'medium' },
+                ],
+            },
+            1,
+        ],
+    ]);
     await check('antigravity', 'gemini-4-neon', null, [{ id: 'thought_level', value: 'low' }], agCaps, [
         [{ options: [{ id: 'thought_level', value: 'low' }] }, 0],
         [{ executedModel: 'gemini-4-neon-low' }, 0],

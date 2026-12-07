@@ -1,6 +1,34 @@
 import type { ModelSelection } from './board-domain.ts';
 import type { ExecutionSettings } from './run-settings.ts';
 
+/**
+ * Primary reasoning or effort option IDs, in priority order.
+ * Matches `REASONING_EFFORT_OPTION_IDS` in pingdotgg/t3code
+ * `packages/client-runtime/src/state/threadExecution.ts` at 7b89e29a6da8ce2dcb1ee1bb975f8ab0a440bbb6.
+ */
+export const REASONING_EFFORT_OPTION_IDS: readonly string[] = [
+    'reasoningEffort',
+    'effort',
+    'reasoning',
+    'variant',
+    'reasoning_effort',
+    'thinking_level',
+    'thought_level',
+];
+
+/** Finds the highest-priority reasoning or effort option entry per `REASONING_EFFORT_OPTION_IDS`. */
+export function reasoningEffortOption<T extends { id: string }>(options: readonly T[] | undefined): T | undefined {
+    if (!options) return undefined;
+
+    for (const id of REASONING_EFFORT_OPTION_IDS) {
+        const match = options.find((option) => option.id === id);
+
+        if (match !== undefined) return match;
+    }
+
+    return undefined;
+}
+
 /** Only public execution capabilities, never provider configuration or credentials. */
 export interface ExecutionModel {
     instanceId: string;
@@ -20,10 +48,10 @@ export function executionTarget(request: ExecutionSettings, models: readonly Exe
 
     if (capability.problem) throw new Error(`${instanceId}/${model}: ${capability.problem}`);
 
-    const options = request.options.filter((option) => !['effort', 'reasoningEffort'].includes(option.id));
+    const options = request.options.filter((option) => !REASONING_EFFORT_OPTION_IDS.includes(option.id));
 
     if (request.effort !== null) {
-        const effort = capability.options.find((option) => ['effort', 'reasoningEffort'].includes(option.id));
+        const effort = reasoningEffortOption(capability.options);
 
         if (!effort) throw new Error(`${instanceId}/${model} does not offer configured effort ${request.effort}.`);
 
@@ -40,12 +68,12 @@ export function executionTarget(request: ExecutionSettings, models: readonly Exe
 
 /** Normalize an actual selection without claiming any unreported provider defaults. */
 export function executionSettingsOf(selection: ModelSelection): ExecutionSettings {
-    const effort = selection.options?.find((option) => ['effort', 'reasoningEffort'].includes(option.id))?.value;
+    const effort = reasoningEffortOption(selection.options)?.value;
 
     return {
         model: { instanceId: selection.instanceId, model: selection.model },
         effort: typeof effort === 'string' ? effort : null,
-        options: selection.options?.filter((option) => !['effort', 'reasoningEffort'].includes(option.id)) ?? [],
+        options: selection.options?.filter((option) => !REASONING_EFFORT_OPTION_IDS.includes(option.id)) ?? [],
     };
 }
 
@@ -53,7 +81,7 @@ export function executionMismatch(requested: ExecutionSettings, actual: Executio
     const options = (value: ExecutionSettings) =>
         JSON.stringify(
             [...value.options]
-                .filter((option) => !['effort', 'reasoningEffort'].includes(option.id))
+                .filter((option) => !REASONING_EFFORT_OPTION_IDS.includes(option.id))
                 .sort((a, b) => a.id.localeCompare(b.id)),
         );
 

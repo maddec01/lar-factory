@@ -1,4 +1,5 @@
 import type { ModelSelection } from './board-domain.ts';
+import { REASONING_EFFORT_OPTION_IDS, reasoningEffortOption } from './execution-target.ts';
 import { parseFactorySettings } from './factory-settings-parse.ts';
 import {
     BUILTIN_REVIEWERS,
@@ -33,7 +34,7 @@ function apply(
 }
 
 const effortOf = (selection: ModelSelection | null) => {
-    const value = selection?.options?.find((entry) => entry.id === 'effort' || entry.id === 'reasoningEffort')?.value;
+    const value = reasoningEffortOption(selection?.options)?.value;
 
     return typeof value === 'string' ? value : null;
 };
@@ -70,7 +71,7 @@ export function resolveFactorySettings(
         model: selection ? { instanceId: selection.instanceId, model: selection.model } : null,
         effort: roleOverride.effort ?? threadEffort,
         // Return non-effort options separately to avoid a contradictory effort in a model selection.
-        options: selection?.options?.filter((entry) => !['effort', 'reasoningEffort'].includes(entry.id)) ?? [],
+        options: selection?.options?.filter((entry) => !REASONING_EFFORT_OPTION_IDS.includes(entry.id)) ?? [],
         reviewers: parsed.reviewers.filter((entry) => entry.mode.kind !== 'never'),
     });
 }

@@ -1,5 +1,9 @@
 import { isRecord } from '@lar-factory/shared';
-import { executionMismatch, executionSettingsOf } from '@lar-factory/shared/execution-target';
+import {
+    executionMismatch,
+    executionSettingsOf,
+    REASONING_EFFORT_OPTION_IDS,
+} from '@lar-factory/shared/execution-target';
 import type { ExecutionSettings, RoleRunFinish } from '@lar-factory/shared/run-settings';
 import { randomUUID } from 'node:crypto';
 
@@ -34,7 +38,7 @@ export function executionReport(projection: unknown, threadId: string): RoleRunF
     if (
         new Set(options.map((option) => option.id)).size !== options.length ||
         options.some((option) => !option.id.trim()) ||
-        options.filter((option) => ['effort', 'reasoningEffort'].includes(option.id)).length > 1
+        options.filter((option) => REASONING_EFFORT_OPTION_IDS.includes(option.id)).length > 1
     )
         return null;
 

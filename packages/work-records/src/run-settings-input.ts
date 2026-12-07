@@ -1,4 +1,5 @@
 import { isRecord, type ModelSelection, type ModelSelectionOption } from '@lar-factory/shared';
+import { REASONING_EFFORT_OPTION_IDS, reasoningEffortOption } from '@lar-factory/shared/execution-target';
 import {
     FACTORY_ROLES,
     THREAD_KINDS,
@@ -57,7 +58,7 @@ export function executionSettings(value: unknown): ExecutionSettings {
     const options = selectionOptions(input.options);
     const effort = input.effort === null ? null : runText(input.effort);
 
-    if (options.some((option) => ['effort', 'reasoningEffort'].includes(option.id) && option.value !== effort))
+    if (options.some((option) => REASONING_EFFORT_OPTION_IDS.includes(option.id) && option.value !== effort))
         invalidRun('Execution effort conflicts with its options.');
 
     return {
@@ -73,8 +74,12 @@ function selection(value: unknown): ModelSelection | null | undefined {
     const input = runObject(value, ['instanceId', 'model', 'options']);
     const options = input.options ?? [];
     const effort = Array.isArray(options)
-        ? (options.find((option) => isRecord(option) && ['effort', 'reasoningEffort'].includes(String(option.id)))
-              ?.value ?? null)
+        ? (reasoningEffortOption(
+              options.filter(
+                  (option): option is { id: string; value?: unknown } =>
+                      isRecord(option) && typeof option.id === 'string',
+              ),
+          )?.value ?? null)
         : null;
     const parsed = executionSettings({ model: { instanceId: input.instanceId, model: input.model }, effort, options });
 

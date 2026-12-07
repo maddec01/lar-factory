@@ -72,3 +72,4 @@ export { reservesBuildSlot } from './build-capacity.ts';
 
 export * from './release-notice.ts';
 export * from './dependency-status.ts';
+export { REASONING_EFFORT_OPTION_IDS, reasoningEffortOption } from './execution-target.ts';

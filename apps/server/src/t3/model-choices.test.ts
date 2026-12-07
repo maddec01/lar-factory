@@ -376,3 +376,194 @@ test("a choice takes the default's options only for the same instance and model"
     assert.deepEqual(launchSelection(choice, GLOBAL), choice);
     assert.deepEqual(launchSelection(choice, null), choice);
 });
+
+test('extracts primary reasoning effort across all T3 option IDs and omits non-effort options in live and manifest configs', (t) => {
+    const manifest = {
+        fetchedAtMs: 1,
+        manifest: {
+            currentModels: {
+                antigravity: ['gemini-4-neon'],
+                claudeAgent: ['claude-opus-5-5'],
+                codex: ['gpt-6.1-sol'],
+            },
+            providers: {
+                antigravity: {
+                    profiles: {
+                        neon: {
+                            capabilities: {
+                                optionDescriptors: [
+                                    { id: 'fastMode', type: 'boolean' },
+                                    {
+                                        id: 'thought_level',
+                                        type: 'select',
+                                        options: [
+                                            { id: 'low', label: 'Low' },
+                                            { id: 'medium', label: 'Medium' },
+                                            { id: 'high', label: 'High' },
+                                        ],
+                                    },
+                                ],
+                            },
+                        },
+                    },
+                    models: [
+                        {
+                            slug: 'gemini-4-neon',
+                            name: 'Gemini 4 Neon',
+                            shortName: '4 Neon',
+                            status: 'current',
+                            profile: 'neon',
+                        },
+                    ],
+                },
+                claudeAgent: {
+                    profiles: {
+                        opus: {
+                            capabilities: {
+                                optionDescriptors: [
+                                    {
+                                        id: 'effort',
+                                        type: 'select',
+                                        options: [
+                                            { id: 'low', label: 'Low' },
+                                            { id: 'max', label: 'Max' },
+                                        ],
+                                    },
+                                    { id: 'fastMode', type: 'boolean' },
+                                    { id: 'ultracode', type: 'boolean' },
+                                ],
+                            },
+                        },
+                    },
+                    models: [{ slug: 'claude-opus-5-5', name: 'Claude Opus 5.5', status: 'current', profile: 'opus' }],
+                },
+                codex: {
+                    models: [{ slug: 'gpt-6.1-sol', name: 'GPT-6.1 Sol', status: 'current' }],
+                },
+            },
+        },
+    };
+    const settings = {
+        providerInstances: {
+            antigravity: { driver: 'antigravity', enabled: true },
+            claudeAgent: { driver: 'claudeAgent', enabled: true },
+            codex: { driver: 'codex', enabled: true },
+            opencode: { driver: 'opencode', enabled: true },
+        },
+    };
+
+    // Manifest fallback when live T3 server config is unavailable.
+    const fallback = loadModelChoices(files(t, settings, manifest));
+
+    assert.deepEqual(fallback.groups.find((g) => g.instanceId === 'antigravity')?.models, [
+        {
+            slug: 'gemini-4-neon',
+            label: '4 Neon',
+            efforts: [
+                { value: 'low', label: 'Low' },
+                { value: 'medium', label: 'Medium' },
+                { value: 'high', label: 'High' },
+            ],
+        },
+    ]);
+    assert.deepEqual(fallback.groups.find((g) => g.instanceId === 'claudeAgent')?.models, [
+        {
+            slug: 'claude-opus-5-5',
+            label: 'Opus 5.5',
+            efforts: [
+                { value: 'low', label: 'Low' },
+                { value: 'max', label: 'Max' },
+            ],
+        },
+    ]);
+
+    // Live server config with compacted modelCapabilityProfiles and secondary non-effort selectors.
+    const liveReported = mergeReportedModels(new Map(), {
+        modelCapabilityProfiles: {
+            p0: [
+                { id: 'serviceTier', type: 'select', options: [{ id: 'priority', label: 'Priority' }] },
+                { id: 'thinking_level', type: 'select', options: [{ id: 'deep', label: 'Deep' }] },
+            ],
+        },
+        providers: [
+            {
+                instanceId: 'opencode',
+                driver: 'opencode',
+                enabled: true,
+                models: [
+                    {
+                        slug: 'open-1',
+                        name: 'Open 1',
+                        capabilities: { optionProfileId: 'p0' },
+                    },
+                    {
+                        slug: 'open-2',
+                        name: 'Open 2',
+                        capabilities: {
+                            optionDescriptors: [
+                                { id: 'ultracode', type: 'select', options: [{ id: 'on', label: 'On' }] },
+                                { id: 'variant', type: 'select', options: [{ id: 'high', label: 'High' }] },
+                            ],
+                        },
+                    },
+                    {
+                        slug: 'open-3',
+                        name: 'Open 3',
+                        capabilities: {
+                            optionDescriptors: [
+                                { id: 'fastMode', type: 'boolean' },
+                                { id: 'serviceTier', type: 'select', options: [{ id: 'fast', label: 'Fast' }] },
+                            ],
+                        },
+                    },
+                ],
+            },
+        ],
+    })!;
+    const live = loadModelChoices({ ...files(t, settings, manifest), reported: liveReported });
+
+    assert.deepEqual(live.groups.find((g) => g.instanceId === 'opencode')?.models, [
+        { slug: 'open-1', label: 'Open 1', efforts: [{ value: 'deep', label: 'Deep' }] },
+        { slug: 'open-2', label: 'Open 2', efforts: [{ value: 'high', label: 'High' }] },
+        { slug: 'open-3', label: 'Open 3' },
+    ]);
+});
+
+test('syncs T3 driver display names, default-disabled drivers, and permanently disabled grok', (t) => {
+    const settings = {
+        projectSettingsFolded: true,
+        defaultModelSelection: { instanceId: 'codex', model: 'gpt-a' },
+        providerInstances: {
+            cursor: { driver: 'cursor', enabled: true },
+            fx: { driver: 'fx' },
+            fx_on: { driver: 'fx', enabled: true },
+            kiro: { driver: 'kiro' },
+            kiro_on: { driver: 'kiro', enabled: true },
+            grok: { driver: 'grok', enabled: true },
+        },
+        projectSettingsOverrides: {
+            p: {
+                defaultModelSelection: { instanceId: 'grok', model: 'grok-1' },
+                providerInstances: { grok: { enabled: true } },
+            },
+        },
+    };
+    const reported = reports(
+        { instanceId: 'cursor', driver: 'cursor', models: [{ slug: 'grok-code', name: 'Grok Code' }] },
+        { instanceId: 'fx', driver: 'fx', models: [{ slug: 'fx-1', name: 'FX 1' }] },
+        { instanceId: 'fx_on', driver: 'fx', models: [{ slug: 'fx-1', name: 'FX 1' }] },
+        { instanceId: 'kiro', driver: 'kiro', models: [{ slug: 'kiro-1', name: 'Kiro 1' }] },
+        { instanceId: 'kiro_on', driver: 'kiro', models: [{ slug: 'kiro-1', name: 'Kiro 1' }] },
+        { instanceId: 'grok', driver: 'grok', models: [{ slug: 'grok-1', name: 'Grok 1' }] },
+    );
+    const { groups } = loadModelChoices({ ...files(t, settings), reported });
+    const byId = new Map(groups.map((g) => [g.instanceId, g.name]));
+
+    assert.equal(byId.get('cursor'), 'Grok Build · Default');
+    assert.equal(byId.get('fx'), undefined, 'fx is disabled by default');
+    assert.equal(byId.get('fx_on'), 'fx · On');
+    assert.equal(byId.get('kiro'), undefined, 'kiro is disabled by default');
+    assert.equal(byId.get('kiro_on'), 'Kiro · On');
+    assert.equal(byId.get('grok'), undefined, 'grok is always disabled');
+    assert.deepEqual(effectiveDefaults(settings, 'p', noLegacy).selection, { instanceId: 'codex', model: 'gpt-a' });
+});

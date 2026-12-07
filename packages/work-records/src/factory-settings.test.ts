@@ -109,3 +109,24 @@ it('reads legacy built-in edits as custom copies and persists the migration on S
     expect(readFactorySettings(dir).settings).toEqual(migrated);
     expect(JSON.parse(readFileSync(file, 'utf8')).version).toBe(2);
 });
+
+it('loads legacy v2 factory-settings.json without stages and persists stage overrides cleanly', () => {
+    const dir = tempDir();
+    const { stages: _, ...legacy } = defaultFactorySettings();
+
+    legacy.threadKinds.build = { model: { instanceId: 'codex', model: 'gpt-5' }, effort: 'high' };
+    legacy.roles.planner = { effort: 'low' };
+    legacy.retro = false;
+    writeFileSync(join(dir, 'factory-settings.json'), JSON.stringify(legacy));
+
+    const loaded = readFactorySettings(dir).settings;
+
+    expect(loaded.stages).toEqual({});
+    expect(loaded.threadKinds.build).toEqual(legacy.threadKinds.build);
+    expect(loaded.roles.planner).toEqual(legacy.roles.planner);
+    expect(loaded.retro).toBe(false);
+
+    loaded.stages.review = { model: { instanceId: 'antigravity', model: 'gemini-4-neon' }, effort: 'medium' };
+    writeFactorySettings(loaded, dir);
+    expect(readFactorySettings(dir).settings).toEqual(loaded);
+});

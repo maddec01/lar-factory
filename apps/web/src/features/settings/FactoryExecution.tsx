@@ -1,88 +1,124 @@
 import type { ExecutionOverride, FactoryModelGroup } from '@lar-factory/shared/factory-settings';
 
-import { FactoryCellChoice, FactoryModelRow } from '@/ui/board';
+import { availableEfforts, nextOverrideForModel } from './FactoryDraft';
+import { FactoryExecutionFields } from '@/ui/board';
 
-/** Model and effort inherit separately. An unavailable saved choice is always visible. */
+type ModelChoice = NonNullable<ExecutionOverride['model']>;
+
+/** Provider, model, and effort pickers with exact T3 labels/values. Invalid effort resets to inherit on model switch. */
 export function FactoryExecution({
     label,
     value,
     groups,
     inherited,
+    inheritedModel,
+    compact,
     onChange,
 }: {
     label: string;
     value: ExecutionOverride;
     groups: FactoryModelGroup[];
     inherited: string;
+    inheritedModel?: ModelChoice;
+    compact?: boolean;
     onChange: (value: ExecutionOverride) => void;
 }) {
-    const models = groups.flatMap((group) =>
-        group.models.map((model) => ({
-            value: JSON.stringify({ instanceId: group.instanceId, model: model.slug }),
-            label: `${group.name} ${model.label}`,
+    const selectedProvider = value.model?.instanceId ?? 'inherit';
+    const selectedGroup = groups.find((group) => group.instanceId === value.model?.instanceId);
+    const providerOptions = [
+        { value: 'inherit', label: inherited },
+        ...groups.map((group) => ({
+            value: group.instanceId,
+            label: group.name,
+            disabled: group.models.length === 0,
         })),
-    );
-    const selected = value.model ? JSON.stringify(value.model) : 'inherit';
-    const offered = groups
-        .find((group) => group.instanceId === value.model?.instanceId)
-        ?.models.find((model) => model.slug === value.model?.model);
-    // Without a model override the eventual thread/project varies; offer only values T3 advertises somewhere.
-    const efforts = value.model
-        ? (offered?.efforts ?? [])
+        ...(value.model && !selectedGroup
+            ? [{ value: value.model.instanceId, label: `${value.model.instanceId} (not offered)`, disabled: true }]
+            : []),
+    ];
+
+    const modelOptions = value.model
+        ? [
+              { value: 'inherit', label: inherited },
+              ...(selectedGroup?.models ?? []).map((model) => ({ value: model.slug, label: model.label })),
+              ...(!selectedGroup?.models.some((model) => model.slug === value.model!.model)
+                  ? [{ value: value.model.model, label: `${value.model.model} (not offered)`, disabled: true }]
+                  : []),
+          ]
         : [
-              ...new Map(
-                  groups
-                      .flatMap((group) => group.models.flatMap((model) => model.efforts ?? []))
-                      .map((entry) => [entry.value, entry]),
-              ).values(),
+              { value: 'inherit', label: inherited },
+              ...groups.flatMap((group) =>
+                  group.models.map((model) => ({
+                      value: JSON.stringify({ instanceId: group.instanceId, model: model.slug }),
+                      label: `${group.name} · ${model.label}`,
+                  })),
+              ),
           ];
 
+    const efforts = availableEfforts(groups, value.model ?? inheritedModel);
+    const effortOptions = [
+        { value: 'inherit', label: inherited },
+        ...efforts,
+        ...(value.effort && !efforts.some((entry) => entry.value === value.effort)
+            ? [{ value: value.effort, label: `${value.effort} (not offered)`, disabled: true }]
+            : []),
+    ];
+
     return (
-        <FactoryModelRow label={label}>
-            <FactoryCellChoice
-                label="Model"
-                context={label}
-                value={selected}
-                options={[
-                    { value: 'inherit', label: inherited },
-                    ...models,
-                    ...(value.model && !models.some((entry) => entry.value === selected)
-                        ? [
-                              {
-                                  value: selected,
-                                  label: `${value.model!.instanceId} ${value.model!.model} (not offered)`,
-                                  disabled: true,
-                              },
-                          ]
-                        : []),
-                ]}
-                onChange={(next) => {
-                    const { model: _model, ...rest } = value;
+        <FactoryExecutionFields
+            context={label}
+            compact={compact}
+            provider={{
+                value: selectedProvider,
+                options: providerOptions,
+                onChange: (next) => {
+                    if (next === 'inherit') {
+                        onChange(nextOverrideForModel(value, undefined, groups, inheritedModel));
+
+                        return;
+                    }
+
+                    const firstModel = groups.find((entry) => entry.instanceId === next)?.models[0];
+
+                    if (!firstModel) return;
 
                     onChange(
-                        next !== 'inherit'
-                            ? { ...rest, model: JSON.parse(next) as NonNullable<ExecutionOverride['model']> }
-                            : rest,
+                        nextOverrideForModel(
+                            value,
+                            { instanceId: next, model: firstModel.slug },
+                            groups,
+                            inheritedModel,
+                        ),
                     );
-                }}
-            />
-            <FactoryCellChoice
-                label="Effort"
-                context={label}
-                value={value.effort ?? 'inherit'}
-                options={[
-                    { value: 'inherit', label: inherited },
-                    ...efforts,
-                    ...(value.effort && !efforts.some((entry) => entry.value === value.effort)
-                        ? [{ value: value.effort, label: `${value.effort} (not offered)`, disabled: true }]
-                        : []),
-                ]}
-                onChange={(next) => {
+                },
+            }}
+            model={{
+                value: value.model ? value.model.model : 'inherit',
+                options: modelOptions,
+                onChange: (next) => {
+                    if (next === 'inherit') {
+                        onChange(nextOverrideForModel(value, undefined, groups, inheritedModel));
+
+                        return;
+                    }
+
+                    const nextModel = value.model
+                        ? { instanceId: value.model.instanceId, model: next }
+                        : (JSON.parse(next) as ModelChoice);
+
+                    onChange(nextOverrideForModel(value, nextModel, groups, inheritedModel));
+                },
+            }}
+            effort={{
+                value: value.effort ?? 'inherit',
+                options: effortOptions,
+                disabled: efforts.length === 0 && !value.effort,
+                onChange: (next) => {
                     const { effort: _effort, ...rest } = value;
 
                     onChange(next !== 'inherit' ? { ...rest, effort: next } : rest);
-                }}
-            />
-        </FactoryModelRow>
+                },
+            }}
+        />
     );
 }

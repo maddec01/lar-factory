@@ -54,7 +54,7 @@ test('settings reads and writes use the existing origin, app-secret and body gua
 
 test('HTTP save and load round-trip preserves stage overrides, custom reviewers and retro', async (t) => {
     const dir = tempDir(t, 'lar-http-settings-');
-    const agents = join(dir, 'lar-build', 'agents');
+    const agents = join(dir, 'skills', 'lar-build', 'agents');
 
     mkdirSync(agents, { recursive: true });
     for (const id of ['code', 'security', 'ui', 'performance'])

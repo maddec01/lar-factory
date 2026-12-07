@@ -22,7 +22,7 @@ export function factorySettingsService(
         Object.fromEntries(
             BUILTIN_REVIEWERS.map((id) => [
                 id,
-                readFileSync(join(bundle, 'lar-build', 'agents', `reviewer-${id}.md`), 'utf8'),
+                readFileSync(join(bundle, 'skills', 'lar-build', 'agents', `reviewer-${id}.md`), 'utf8'),
             ]),
         ) as FactorySettingsState['defaults'];
 

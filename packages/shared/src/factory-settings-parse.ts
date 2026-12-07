@@ -2,6 +2,7 @@ import { migrateReviewerEdits, type LegacyReviewer } from './factory-settings-mi
 import {
     BUILTIN_REVIEWERS,
     builtinReviewerMode,
+    EXECUTION_STAGES,
     FACTORY_ROLES,
     THREAD_KINDS,
     defaultFactorySettings,
@@ -165,17 +166,21 @@ export function parseFactorySettings(value: unknown): FactorySettings {
 
     if (
         !isRecord(value) ||
-        !keys(value, ['version', 'threadKinds', 'roles', 'reviewers', 'retro']) ||
+        !keys(value, ['version', 'stages', 'threadKinds', 'roles', 'reviewers', 'retro']) ||
         (value.version !== 1 && value.version !== 2) ||
         (value.retro !== undefined && typeof value.retro !== 'boolean')
     )
         throw invalid();
 
+    const stages = value.stages === undefined ? {} : value.stages;
     const kinds = value.threadKinds === undefined ? {} : value.threadKinds;
     const roles = value.roles === undefined ? {} : value.roles;
     const supplied = value.reviewers === undefined ? [] : value.reviewers;
 
     if (
+        !isRecord(stages) ||
+        !keys(stages, EXECUTION_STAGES) ||
+        !Object.values(stages).every(override) ||
         !isRecord(kinds) ||
         !keys(kinds, THREAD_KINDS) ||
         !Object.values(kinds).every(override) ||
@@ -202,6 +207,7 @@ export function parseFactorySettings(value: unknown): FactorySettings {
 
     const settings = structuredClone({
         version: 2,
+        stages,
         threadKinds: kinds,
         roles,
         reviewers,

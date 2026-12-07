@@ -707,3 +707,140 @@ it('keeps exact matching for legacy role runs saved without saved option default
         expect((await f.finish(executionId, reported({ ...base, executedModel }))).status).toBe(status);
     }
 });
+
+it('propagates stage-inherited thought_level through role-launch and role-finish for approver and custom reviewers', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lar-role-stage-'));
+    const records = await openWorkRecords(workRecordsPath(dir));
+
+    fixtures.push({ dir, records });
+
+    const settings = defaultFactorySettings();
+
+    settings.stages.building = { model: { instanceId: 'antigravity', model: 'gemini-4-neon' }, effort: 'high' };
+    settings.stages.review = { effort: 'medium' };
+    settings.reviewers.push({
+        id: 'api',
+        name: 'API',
+        mode: { kind: 'always' },
+        instructions: { kind: 'revision', revision: 1 },
+        revisions: [{ revision: 1, text: 'Check API contracts.' }],
+    });
+    writeFactorySettings(settings, dir);
+
+    const { workId } = records.create({ title: 'Stage role fixture', repository: 'test/repo', kind: 'build' });
+
+    records.snapshotRun(workId, records.read(workId).revision, {
+        runId: 'stage-run',
+        kind: 'build',
+        skills: [],
+        packaged: {
+            version: 'fixture',
+            reviewers: { code: 'Code', security: 'Security', ui: 'UI', performance: 'Performance' },
+        },
+    });
+
+    const shape = join(dir, 'shape.md');
+    const build = join(dir, 'build.md');
+    const capabilities = join(dir, 'capabilities.json');
+    const task = join(dir, 'task.md');
+
+    for (const path of [shape, build, join(dir, 'lar-work')]) writeFileSync(path, 'fixture');
+    writeFileSync(task, 'Review the changes.');
+    writeFileSync(
+        capabilities,
+        JSON.stringify({
+            providers: [
+                {
+                    providerInstanceId: 'antigravity',
+                    canRunChildTask: true,
+                    models: [
+                        {
+                            id: 'gemini-4-neon',
+                            options: [{ id: 'thought_level', values: ['low', 'medium', 'high'], default: 'high' }],
+                        },
+                    ],
+                },
+            ],
+        }),
+    );
+
+    const run = async (args: string[], stdin?: string) => {
+        let stdout = '';
+        let stderr = '';
+        const out = vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+            stdout += String(chunk);
+
+            return true;
+        });
+        const err = vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+            stderr += String(chunk);
+
+            return true;
+        });
+
+        for (const [key, value] of Object.entries({
+            LAR_FACTORY_BIN: dir,
+            LAR_FACTORY_SHAPE_SKILL: shape,
+            LAR_FACTORY_BUILD_SKILL: build,
+        }))
+            vi.stubEnv(key, value);
+
+        try {
+            if (stdin !== undefined) {
+                const file = join(dir, 'finish.json');
+
+                writeFileSync(file, stdin);
+                args = [...args, '--file', file];
+            }
+
+            const status = await roleCommand(args[0]!, [...args.slice(1), '--data-dir', dir]);
+
+            return { status, stdout, stderr };
+        } finally {
+            out.mockRestore();
+            err.mockRestore();
+            vi.unstubAllEnvs();
+        }
+    };
+
+    for (const role of ['approver', 'reviewer:api'] as const) {
+        const launched = await run([
+            'role-launch',
+            workId,
+            '--run-id',
+            'stage-run',
+            '--role',
+            role,
+            '--capabilities',
+            capabilities,
+            '--task',
+            task,
+        ]);
+
+        expect(launched.stderr).toBe('');
+        expect(launched.status).toBe(0);
+
+        const args = JSON.parse(launched.stdout);
+
+        expect(args.target).toEqual({
+            providerInstanceId: 'antigravity',
+            model: 'gemini-4-neon',
+            options: { thought_level: 'medium' },
+        });
+
+        const finished = await run(
+            ['role-finish', workId, '--execution-id', args.clientRequestId],
+            JSON.stringify(
+                reported({
+                    providerInstanceId: 'antigravity',
+                    model: 'gemini-4-neon',
+                    executedModel: 'gemini-4-neon',
+                    options: [{ id: 'thought_level', value: 'medium' }],
+                }),
+            ),
+        );
+
+        expect(finished.stderr).toBe('');
+        expect(finished.status).toBe(0);
+    }
+});

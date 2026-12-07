@@ -127,3 +127,21 @@ it('reads saved settings without Retro as on, keeps it off once saved, and rejec
     expect(parseFactorySettings({ ...saved, retro: false }).retro).toBe(false);
     expect(() => parseFactorySettings({ ...saved, retro: 'off' })).toThrow('Invalid factory settings');
 });
+
+it('loads legacy settings without stages while keeping threadKinds and roles, and refuses retro model overrides', () => {
+    const { stages: _, ...legacy } = defaultFactorySettings();
+
+    legacy.threadKinds.build = { model: other, effort: 'medium' };
+    legacy.roles.planner = { effort: 'low' };
+    legacy.retro = false;
+
+    const parsed = parseFactorySettings(legacy);
+
+    expect(parsed.stages).toEqual({});
+    expect(parsed.threadKinds.build).toEqual({ model: other, effort: 'medium' });
+    expect(parsed.roles.planner).toEqual({ effort: 'low' });
+    expect(parsed.retro).toBe(false);
+    expect(() => parseFactorySettings({ ...parsed, stages: { retro: { effort: 'low' } } })).toThrow(
+        'Invalid factory settings',
+    );
+});

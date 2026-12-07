@@ -1,6 +1,11 @@
 // Machine-wide workflow choices. No filesystem or provider access: both the server and lar-work use this contract.
 import type { ModelChoice, ModelGroup } from './board-domain.ts';
 
+export const FACTORY_STAGES = ['shaping', 'planning', 'building', 'review', 'retro'] as const;
+export type FactoryStage = (typeof FACTORY_STAGES)[number];
+export const EXECUTION_STAGES = ['shaping', 'planning', 'building', 'review'] as const;
+export type ExecutionStage = (typeof EXECUTION_STAGES)[number];
+
 export const THREAD_KINDS = ['shaping', 'concept', 'decision', 'build'] as const;
 export type ThreadKind = (typeof THREAD_KINDS)[number];
 export const FACTORY_ROLES = [
@@ -20,6 +25,47 @@ export const FACTORY_ROLES = [
 export type FactoryRole = (typeof FACTORY_ROLES)[number] | `reviewer:${string}`;
 export const BUILTIN_REVIEWERS = ['code', 'security', 'ui', 'performance'] as const;
 export type BuiltinReviewer = (typeof BUILTIN_REVIEWERS)[number];
+
+/** Parent stage for execution inheritance; null inherits from Project default in T3. */
+export const STAGE_PARENT: Record<ExecutionStage, ExecutionStage | null> = {
+    shaping: null,
+    building: null,
+    planning: 'building',
+    review: 'building',
+};
+
+export const STAGE_THREAD_KINDS: Record<ExecutionStage, readonly ThreadKind[]> = {
+    shaping: ['shaping', 'concept', 'decision'],
+    planning: [],
+    building: ['build'],
+    review: [],
+};
+
+export const STAGE_ROLES: Record<ExecutionStage, readonly (typeof FACTORY_ROLES)[number][]> = {
+    shaping: ['explore', 'diagnose', 'research', 'prototype', 'doubt'],
+    planning: ['planner'],
+    building: ['implementer', 'checks', 'fixer', 'domain-docs', 'ci-fixer'],
+    review: ['approver'],
+};
+
+const THREAD_KIND_STAGE: Record<ThreadKind, ExecutionStage> = {
+    shaping: 'shaping',
+    concept: 'shaping',
+    decision: 'shaping',
+    build: 'building',
+};
+
+const ROLE_STAGE = Object.fromEntries(
+    EXECUTION_STAGES.flatMap((stage) => STAGE_ROLES[stage].map((role) => [role, stage])),
+) as Record<(typeof FACTORY_ROLES)[number], ExecutionStage>;
+
+export function threadKindStage(kind: ThreadKind): ExecutionStage {
+    return THREAD_KIND_STAGE[kind];
+}
+
+export function roleStage(role: FactoryRole): ExecutionStage {
+    return role.startsWith('reviewer:') ? 'review' : ROLE_STAGE[role as (typeof FACTORY_ROLES)[number]];
+}
 
 /** Absent fields inherit independently. Provider support is checked at launch, never guessed by the settings store. */
 export interface ExecutionOverride {
@@ -65,6 +111,7 @@ export function builtinReviewerMode(id: BuiltinReviewer, kind: ReviewerMode['kin
 
 export interface FactorySettings {
     version: 2;
+    stages: Partial<Record<ExecutionStage, ExecutionOverride>>;
     threadKinds: Partial<Record<ThreadKind, ExecutionOverride>>;
     roles: Partial<Record<FactoryRole, ExecutionOverride>>;
     reviewers: ReviewerDefinition[];
@@ -87,6 +134,7 @@ export interface FactorySettingsState {
 export function defaultFactorySettings(): FactorySettings {
     return {
         version: 2,
+        stages: {},
         threadKinds: {},
         roles: {},
         reviewers: BUILTIN_REVIEWERS.map((id) => ({

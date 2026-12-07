@@ -409,3 +409,47 @@ it('S05 F3: only the matching terminal T3 result can replace inferred abandonmen
     ).toThrow(/agent|system|technical/i);
     expect(records.read(workId).needsYou).toBeNull();
 });
+
+it('captures stage inheritance, newly added reviewer inheritance, and Antigravity thought_level', async () => {
+    const { dir, records, workId, revision } = await fixture();
+    const settings = defaultFactorySettings();
+
+    settings.stages.building = { model: { instanceId: 'codex-main', model: 'build-model' }, effort: 'medium' };
+    settings.stages.planning = { effort: 'high' };
+    settings.stages.review = { model: { instanceId: 'antigravity', model: 'gemini-4-neon' }, effort: 'low' };
+    settings.reviewers.push({
+        id: 'api',
+        name: 'API',
+        mode: { kind: 'always' },
+        instructions: { kind: 'revision', revision: 1 },
+        revisions: [{ revision: 1, text: 'Check API contracts.' }],
+    });
+    writeFactorySettings(settings, dir);
+
+    const snapshot = records.snapshotRun(workId, revision(), {
+        ...input('run-stage'),
+        projectDefault: {
+            instanceId: 'antigravity',
+            model: 'gemini-4-neon',
+            options: [{ id: 'thought_level', value: 'high' }],
+        },
+    });
+
+    expect(snapshot.thread).toEqual({
+        model: { instanceId: 'codex-main', model: 'build-model' },
+        effort: 'medium',
+        options: [],
+    });
+    expect(snapshot.roles.implementer).toEqual(snapshot.thread);
+    expect(snapshot.roles.planner).toEqual({
+        model: { instanceId: 'codex-main', model: 'build-model' },
+        effort: 'high',
+        options: [],
+    });
+    expect(snapshot.roles.approver).toEqual({
+        model: { instanceId: 'antigravity', model: 'gemini-4-neon' },
+        effort: 'low',
+        options: [],
+    });
+    expect(snapshot.roles['reviewer:api']).toEqual(snapshot.roles.approver);
+});

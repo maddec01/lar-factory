@@ -9,7 +9,7 @@ import { factorySettingsService } from './factory-settings.ts';
 
 function service(t: Parameters<typeof tempDir>[0]) {
     const dir = tempDir(t, 'lar-settings-api-');
-    const agents = join(dir, 'lar-build', 'agents');
+    const agents = join(dir, 'skills', 'lar-build', 'agents');
 
     mkdirSync(agents, { recursive: true });
     for (const id of ['code', 'security', 'ui', 'performance'])

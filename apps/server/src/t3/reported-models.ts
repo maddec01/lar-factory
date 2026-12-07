@@ -37,6 +37,7 @@ export function mergeReportedModels(previous: ReportedModels, config: unknown): 
     if (!isRecord(config) || !Array.isArray(config.providers)) return null;
 
     const merged = new Map(previous);
+    const profiles = isRecord(config.modelCapabilityProfiles) ? config.modelCapabilityProfiles : undefined;
 
     for (const provider of config.providers) {
         if (!isRecord(provider) || !text(provider.instanceId) || !text(provider.driver)) continue;
@@ -51,7 +52,7 @@ export function mergeReportedModels(previous: ReportedModels, config: unknown): 
                           aliases: Array.isArray(model.aliases) ? model.aliases.filter(text) : [],
                           legacy: model.isLegacy === true,
                           custom: model.isCustom === true,
-                          efforts: modelEfforts(model.capabilities),
+                          efforts: modelEfforts(model.capabilities, profiles),
                       },
                   ]
                 : [],

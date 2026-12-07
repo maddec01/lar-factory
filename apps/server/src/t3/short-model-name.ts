@@ -1,5 +1,6 @@
-// T3's short model names, as its installed app derives them (nightly 0.1.14-nightly.20261202.5597, client
-// assets: the provider clients' modelFamilies and the name helper their model pickers share).
+// T3's short model names, synced with pingdotgg/t3code main at 7b89e29a6da8ce2dcb1ee1bb975f8ab0a440bbb6:
+// modelShortName in packages/provider-core/src/modelShortName.ts and modelFamilies in
+// packages/client-runtime/src/providerClients.ts (plus provider-*/src/client.ts).
 
 /** The name prefixes each driver's own models carry (modelFamilies). */
 const DRIVER_FAMILIES: Record<string, readonly string[]> = {

@@ -2,11 +2,12 @@
 // hasn't reported yet falls back to T3's cached model manifest.
 // Only instance ids, display names, model slugs, names and efforts
 // leave this file: the settings may hold secrets. Which instances are enabled and
-// what they're called follow pingdotgg/t3code main at a68e6e97c501d265e1edccb47b96f8365c8e38f4:
+// what they're called follow pingdotgg/t3code main at 7b89e29a6da8ce2dcb1ee1bb975f8ab0a440bbb6:
 // resolveProviderInstanceEnabled in packages/contracts/src/settings.ts,
+// PROVIDER_DISPLAY_NAMES in packages/contracts/src/model.ts,
 // deriveProviderInstanceConfigMap in apps/server/src/provider/ProviderInstanceRegistryHydration.ts
 // and resolveProviderInstanceDisplayName in packages/client-runtime/src/state/providerInstanceDisplay.ts.
-// The project's effective default follows pingdotgg/t3code main at 97e35bcf23e4dcf34c2dcffadd37c08db0e01e52:
+// The project's effective default follows pingdotgg/t3code main at 7b89e29a6da8ce2dcb1ee1bb975f8ab0a440bbb6:
 // resolveProjectOverrides in packages/shared/src/projectSettings.ts and
 // resolveProjectProviderInstanceEnabled in packages/contracts/src/settings.ts.
 
@@ -32,16 +33,18 @@ const DRIVER_NAMES: Record<string, string> = {
     antigravity: 'Antigravity',
     codex: 'Codex',
     claudeAgent: 'Claude',
-    cursor: 'Cursor',
-    grok: 'Grok',
+    cursor: 'Grok Build',
+    grok: 'Grok Build (legacy ACP)',
+    fx: 'fx',
+    kiro: 'Kiro',
     muse: 'Muse Code',
     acpRegistry: 'ACP Registry',
     pi: 'Pi',
     opencode: 'OpenCode',
 };
 
-/** Drivers whose settings default to off. */
-const DISABLED_BY_DEFAULT = new Set(['cursor', 'grok', 'muse', 'pi', 'opencode', 'antigravity']);
+/** Drivers whose settings default to off (DEFAULT_DISABLED_PROVIDER_DRIVERS). */
+const DISABLED_BY_DEFAULT = new Set(['cursor', 'fx', 'kiro', 'muse', 'pi', 'opencode', 'antigravity']);
 
 /** Built-in instances (id = driver) that are on while the settings don't list them; the others are off. */
 const BUILT_IN_ENABLED = ['codex', 'claudeAgent'];
@@ -225,11 +228,13 @@ function instanceEnabled(
     stored: Record<string, unknown>,
     instanceId: string,
 ): boolean {
+    const listed = instances(settings).find((instance) => instance.id === instanceId);
+
+    if (listed?.driver === 'grok') return false;
+
     const here = isRecord(stored.providerInstances) ? stored.providerInstances[instanceId] : undefined;
 
     if (isRecord(here) && typeof here.enabled === 'boolean') return here.enabled;
-
-    const listed = instances(settings).find((instance) => instance.id === instanceId);
 
     return listed ? enabled(listed) : false;
 }
@@ -257,6 +262,8 @@ function instances(settings: Record<string, unknown>): Instance[] {
 }
 
 function enabled(instance: Instance): boolean {
+    if (instance.driver === 'grok') return false;
+
     const configEnabled =
         isRecord(instance.config) && typeof instance.config.enabled === 'boolean' ? instance.config.enabled : undefined;
 
@@ -266,6 +273,8 @@ function enabled(instance: Instance): boolean {
         ? instance.enabled
         : (configEnabled ?? !DISABLED_BY_DEFAULT.has(instance.driver));
 }
+
+const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 const humanize = (slug: string) =>
     slug
@@ -281,9 +290,11 @@ function displayName(instance: Instance): string {
     const suffix =
         instance.id === instance.driver
             ? ''
-            : humanize(instance.id.replace(new RegExp(`^${instance.driver}[_-]?`), ''));
+            : humanize(instance.id.replace(new RegExp(`^${escapeRegExp(instance.driver)}[_-]?`), ''));
     const account =
-        named && named !== provider ? named.replace(new RegExp(`^${provider}[ ·:-]+`, 'i'), '') : suffix || 'Default';
+        named && named !== provider
+            ? named.replace(new RegExp(`^${escapeRegExp(provider)}[ ·:-]+`, 'i'), '')
+            : suffix || 'Default';
 
     return `${provider} · ${account}`;
 }
@@ -348,10 +359,13 @@ function manifestModels(manifest: Record<string, unknown> | null, driver: string
                   {
                       slug: model.slug,
                       name: typeof model.name === 'string' && model.name.trim() ? model.name : slugName(model.slug),
+                      ...(typeof model.shortName === 'string' && model.shortName.trim()
+                          ? { shortName: model.shortName }
+                          : {}),
                       aliases: Array.isArray(model.aliases)
                           ? model.aliases.filter((alias) => typeof alias === 'string')
                           : [],
-                      legacy: false,
+                      legacy: model.status === 'legacy',
                       custom: false,
                       efforts: manifestEfforts(provider, model),
                   },

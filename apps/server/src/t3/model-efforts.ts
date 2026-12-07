@@ -1,13 +1,25 @@
-import { isRecord } from '@lar-factory/shared';
+import { isRecord, REASONING_EFFORT_OPTION_IDS } from '@lar-factory/shared';
 
-/** T3 select descriptors only; option IDs and labels are the entire public surface. */
-export function modelEfforts(capabilities: unknown): { value: string; label: string }[] {
-    const descriptors =
-        isRecord(capabilities) && Array.isArray(capabilities.optionDescriptors)
-            ? capabilities.optionDescriptors.filter(isRecord)
-            : [];
-    const effort = descriptors.find(
-        (entry) => ['reasoningEffort', 'effort'].includes(String(entry.id)) && entry.type === 'select',
+/** Option descriptors inline on `capabilities` or referenced via `optionProfileId` in `modelCapabilityProfiles`. */
+export function optionDescriptors(capabilities: unknown, profiles?: unknown): Record<string, unknown>[] {
+    if (!isRecord(capabilities)) return [];
+
+    const inline = Array.isArray(capabilities.optionDescriptors) ? capabilities.optionDescriptors : undefined;
+    const profileId = typeof capabilities.optionProfileId === 'string' ? capabilities.optionProfileId : undefined;
+    const resolved =
+        inline ??
+        (profileId && isRecord(profiles) && Object.hasOwn(profiles, profileId) && Array.isArray(profiles[profileId])
+            ? profiles[profileId]
+            : []);
+
+    return resolved.filter(isRecord);
+}
+
+/** T3 primary reasoning/effort select descriptor only; option IDs and labels are the entire public surface. */
+export function modelEfforts(capabilities: unknown, profiles?: unknown): { value: string; label: string }[] {
+    const selectDescriptors = optionDescriptors(capabilities, profiles).filter((entry) => entry.type === 'select');
+    const effort = REASONING_EFFORT_OPTION_IDS.map((id) => selectDescriptors.find((entry) => entry.id === id)).find(
+        Boolean,
     );
     const options = Array.isArray(effort?.options) ? effort.options.filter(isRecord) : [];
 

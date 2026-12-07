@@ -1,19 +1,22 @@
 import { isRecord } from '@lar-factory/shared';
 import type { ExecutionModel } from '@lar-factory/shared/execution-target';
 
+import { optionDescriptors } from './model-efforts.ts';
 import { subscribeProjects } from './project-subscription.ts';
 import { boardReadSession } from './read-session.ts';
 import { serverRuntimeOrigin } from './t3-settings.ts';
 
-/** T3 nightly 2026-11-13: subscribeServerConfig snapshot, ServerProvider models/capabilities.optionDescriptors. */
+/** T3 server config snapshot (`snapshot` or `compactSnapshot`), ServerProvider models/capabilities. */
 export function executionModels(value: unknown): ExecutionModel[] {
     if (
         !isRecord(value) ||
-        value.type !== 'snapshot' ||
+        (value.type !== 'snapshot' && value.type !== 'compactSnapshot') ||
         !isRecord(value.config) ||
         !Array.isArray(value.config.providers)
     )
         throw new Error('T3 did not report model capabilities.');
+
+    const profiles = isRecord(value.config.modelCapabilityProfiles) ? value.config.modelCapabilityProfiles : undefined;
 
     return value.config.providers.flatMap((provider): ExecutionModel[] => {
         if (!isRecord(provider) || typeof provider.instanceId !== 'string' || !Array.isArray(provider.models))
@@ -35,10 +38,7 @@ export function executionModels(value: unknown): ExecutionModel[] {
         return provider.models.flatMap((model): ExecutionModel[] => {
             if (!isRecord(model) || typeof model.slug !== 'string') return [];
 
-            const descriptors =
-                isRecord(model.capabilities) && Array.isArray(model.capabilities.optionDescriptors)
-                    ? model.capabilities.optionDescriptors
-                    : [];
+            const descriptors = optionDescriptors(model.capabilities, profiles);
 
             return [
                 {

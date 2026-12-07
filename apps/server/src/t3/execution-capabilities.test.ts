@@ -72,3 +72,38 @@ it('reads live capabilities and closes the subscription after the snapshot', asy
     expect(vi.mocked(subscribeProjects).mock.calls[0]![4]!.tag).toBe('subscribeServerConfig');
     expect(stop).toHaveBeenCalledOnce();
 });
+
+it('expands compactSnapshot modelCapabilityProfiles referenced by optionProfileId', () => {
+    const compact = {
+        type: 'compactSnapshot',
+        config: {
+            modelCapabilityProfiles: {
+                p0: [
+                    { id: 'thought_level', type: 'select', options: [{ id: 'low' }, { id: 'medium' }] },
+                    { id: 'fastMode', type: 'boolean' },
+                ],
+            },
+            providers: [
+                {
+                    instanceId: 'antigravity',
+                    enabled: true,
+                    installed: true,
+                    status: 'ready',
+                    auth: { status: 'authenticated' },
+                    models: [{ slug: 'gemini-4-neon', capabilities: { optionProfileId: 'p0' } }],
+                },
+            ],
+        },
+    };
+
+    expect(executionModels(compact)).toEqual([
+        {
+            instanceId: 'antigravity',
+            model: 'gemini-4-neon',
+            options: [
+                { id: 'thought_level', values: ['low', 'medium'] },
+                { id: 'fastMode', values: [true, false] },
+            ],
+        },
+    ]);
+});

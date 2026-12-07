@@ -1,7 +1,9 @@
 import type { ItemStats } from '@lar-factory/shared';
 import assert from 'node:assert/strict';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'vite-plus/test';
 
 import { protocolStatsInputs } from '../../test/execution-observations.ts';
@@ -442,4 +444,132 @@ test('dedup yields in chunks of a bounded size, and its first copy still wins ac
     assert.equal(trace.steps.dedup.pauses, 3);
     assert.equal(stats(['a'])?.tokens, 1000 + records / 2);
     assert.equal(stats(['b'])?.tokens, records / 2, 'the shared record counts once, for the earliest thread');
+});
+
+test('itemStats aggregates Pi, OpenCode, Muse and progressed Claude copies while failing soft on missing providers', async (t) => {
+    const home = tempDir(t, 'lar-multi-provider-');
+
+    // Pi session under default ~/.pi/agent/sessions/
+    const piDir = join(home, '.pi', 'agent', 'sessions');
+
+    mkdirSync(piDir, { recursive: true });
+
+    const piFile = join(piDir, '2026-10-20_pi-1.jsonl');
+
+    writeFileSync(
+        piFile,
+        [
+            JSON.stringify({ type: 'session', id: 'pi-1' }),
+            JSON.stringify({
+                type: 'message',
+                id: 'pm1',
+                timestamp: '2026-10-20T09:05:00Z',
+                message: {
+                    role: 'assistant',
+                    provider: 'anthropic',
+                    model: 'claude-sonnet-4-5',
+                    usage: { input: 1_000, output: 200 },
+                },
+            }),
+        ].join('\n') + '\n',
+    );
+
+    // OpenCode SQLite DB under default ~/.local/share/opencode/opencode.db
+    const ocDir = join(home, '.local', 'share', 'opencode');
+
+    mkdirSync(ocDir, { recursive: true });
+
+    const ocDb = new DatabaseSync(join(ocDir, 'opencode.db'));
+
+    ocDb.exec('CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT)');
+    ocDb.prepare('INSERT INTO message VALUES (?, ?, ?, ?)').run(
+        'oc-m1',
+        'oc-1',
+        Date.parse('2026-10-20T09:06:00Z'),
+        JSON.stringify({
+            role: 'assistant',
+            modelID: 'kimi-k2',
+            providerID: 'opencode-go',
+            tokens: { input: 500, output: 100, reasoning: 50 },
+            cost: 0,
+        }),
+    );
+    ocDb.close();
+
+    // Muse session under ~/.muse/sessions/muse-1/session.jsonl
+    const museDir = join(home, '.muse', 'sessions', 'muse-1');
+
+    mkdirSync(museDir, { recursive: true });
+    writeFileSync(
+        join(museDir, 'session.jsonl'),
+        JSON.stringify({
+            schema_version: 1,
+            record_type: 'event',
+            payload_type: 'runtime.session',
+            payload_schema_version: 1,
+            id: 'env-1',
+            recorded_at: Date.parse('2026-10-20T09:07:00Z') * 1_000,
+            stream: { kind: 'session', id: 'muse-1' },
+            payload: {
+                event: {
+                    kind: 'model_completed',
+                    model: 'claude-sonnet-4-5',
+                    usage: { input_tokens: 400, cached_tokens: 100, output_tokens: 50 },
+                },
+            },
+        }) + '\n',
+    );
+
+    // Claude session with two blocks for one message whose output progresses from 10 to 90.
+    claudeHome(
+        t,
+        {
+            'claude-1': {
+                main: [assistant('m-prog', 100, 0, 0, 10, 'claude-sonnet-4-5')],
+                subagents: { a1: [assistant('m-prog', 100, 0, 0, 90, 'claude-sonnet-4-5')] },
+            },
+        },
+        join(home, '.claude'),
+    );
+
+    const db = statsDb(t, [
+        {
+            id: 't-all',
+            messages: [`Build ${REPO}#99`],
+            sessions: [
+                { driver: 'pi', instance: 'pi', session: piFile },
+                { driver: 'opencode', instance: 'opencode', session: 'oc-1' },
+                { driver: 'muse', instance: 'muse', session: 'muse-1' },
+                { driver: 'claudeAgent', instance: 'claudeAgent', session: 'claude-1' },
+                // Missing provider directory (grok) must fail soft without breaking the others.
+                { driver: 'grok', instance: 'grok', session: 'missing-grok' },
+            ],
+        },
+    ]);
+    const rates = usageRates(t, {
+        'claude-sonnet-4-5': {
+            input_cost_per_token: 3e-6,
+            output_cost_per_token: 15e-6,
+            cache_read_input_token_cost: 0.3e-6,
+        },
+        'opencode_go/kimi-k2': { input_cost_per_token: 1e-6, output_cost_per_token: 4e-6 },
+    });
+    const stats = await reader(db, { home, rates });
+    const actual = stats(REPO, 99);
+
+    // Pi: 1000+200=1200, OpenCode: 500+150=650, Muse: 300+100+50=450, Claude merged: 100+90=190
+    assert.equal(actual?.tokens, 1200 + 650 + 450 + 190);
+
+    const expectedCost =
+        1000 * 3e-6 +
+        200 * 15e-6 + // Pi (rateModel = claude-sonnet-4-5)
+        500 * 1e-6 +
+        150 * 4e-6 + // OpenCode (rateModel = opencode_go/kimi-k2)
+        300 * 3e-6 +
+        100 * 0.3e-6 +
+        50 * 15e-6 + // Muse
+        100 * 3e-6 +
+        90 * 15e-6; // Claude merged copy (output 90)
+
+    assert.ok(Math.abs((actual?.costUsd ?? NaN) - expectedCost) < 1e-9, `${actual?.costUsd} is not ${expectedCost}`);
 });

@@ -3,7 +3,7 @@
 // cached rate table. T3's queries are in t3/t3-db.ts, its settings and the paths to
 // its files in t3/t3-settings.ts, and agent time in agent-time.ts. The Codex
 // speed-tier read is ported from pingdotgg/t3code main at
-// f054d1b8018721bd997d99cbb918a7b17bf098a4: apps/server/src/usage/CodexUsageHistory.ts
+// 7b89e29a6da8ce2dcb1ee1bb975f8ab0a440bbb6: apps/server/src/usage/CodexUsageHistory.ts
 // and apps/server/src/codexModelOptions.ts; the rates loading from
 // apps/server/src/usage/UsageService.ts.
 
@@ -17,13 +17,22 @@ import { readT3Settings } from '../t3/t3-settings.ts';
 import type { InstanceHome, T3Settings, TranscriptDriver } from '../t3/t3-settings.ts';
 import { agentTime } from './agent-time.ts';
 import { codexServiceTier } from './codex-usage.ts';
+import { openCodeSessions } from './opencode-usage.ts';
+import { grokSessions, museSessions, piRateModel, piSessions } from './provider-usage.ts';
 import { createReadTrace } from './read-trace.ts';
 import type { ReadTrace } from './read-trace.ts';
-import { claudeSessions, codexSessions, firstCopies, totalTokens, warmTranscripts } from './transcript-usage.ts';
+import {
+    claudeSessions,
+    codexSessions,
+    mergeUsageCopies,
+    smallestGrokCopy,
+    totalTokens,
+    warmTranscripts,
+} from './transcript-usage.ts';
 import type { PinnedTranscripts, SessionTranscripts } from './transcript-usage.ts';
 import { apiCost, createOverrideRateTable, parseRateTable, resolveModelAliases } from './usage-pricing.ts';
 import type { Pricing, RateTable } from './usage-pricing.ts';
-import type { UsageRecord, UsageSpeed } from './usage-record.ts';
+import type { UsageProvider, UsageRecord, UsageSpeed } from './usage-record.ts';
 
 /**
  * An item's stats over its work record's thread IDs, or null when none of them is in T3;
@@ -51,11 +60,18 @@ export interface StatsSources {
     home: string;
 }
 
-// How each provider driver whose sessions count lists its transcripts.
+// How each provider driver whose sessions count lists its local usage records.
 const DISCOVERY: Record<TranscriptDriver, (home: string, trace: ReadTrace) => Promise<SessionTranscripts>> = {
     claudeAgent: claudeSessions,
     codex: codexSessions,
+    pi: piSessions,
+    opencode: openCodeSessions,
+    muse: museSessions,
+    grok: grokSessions,
 };
+
+const providerRateModel = (provider: UsageProvider, model: string): string | undefined =>
+    provider === 'pi' ? piRateModel(model) : undefined;
 
 /** The rate table as last read, kept until the file changes: the document runs to megabytes. */
 let rateTable: { path: string; mtimeMs: number; size: number; rates: RateTable } | undefined;
@@ -93,6 +109,7 @@ async function loadPricing(ratesPath: string, settings: T3Settings, trace: ReadT
         rates,
         overrides: createOverrideRateTable(settings.priceOverrides),
         aliases: resolveModelAliases(settings.modelAliases),
+        rateModel: providerRateModel,
     };
 }
 
@@ -203,7 +220,7 @@ async function withCodexServiceTiers(
     return resolved;
 }
 
-/** Each session a read counts, once, in T3's order, under the home of its own provider instance. */
+/** Each session a read counts, once per root, in T3's order, under the home(s) of its own provider instance. */
 async function sessionsToRead(
     homes: Map<string, InstanceHome>,
     sessions: readonly ThreadSession[],
@@ -218,17 +235,21 @@ async function sessionsToRead(
 
         if (!source || source.driver !== driver) continue;
 
-        const at = `${source.driver}\0${source.home}`;
+        const roots = source.extraHomes ? [source.home, ...source.extraHomes] : [source.home];
 
-        if (read.has(`${at}\0${session}`)) continue;
+        for (const root of roots) {
+            const at = `${source.driver}\0${root}`;
 
-        read.add(`${at}\0${session}`);
+            if (read.has(`${at}\0${session}`)) continue;
 
-        let transcripts = discovered.get(at);
+            read.add(`${at}\0${session}`);
 
-        if (!transcripts) discovered.set(at, (transcripts = await DISCOVERY[source.driver](source.home, trace)));
+            let transcripts = discovered.get(at);
 
-        found.push({ thread, session, transcripts });
+            if (!transcripts) discovered.set(at, (transcripts = await DISCOVERY[source.driver](root, trace)));
+
+            found.push({ thread, session, transcripts });
+        }
     }
 
     return found;
@@ -236,14 +257,15 @@ async function sessionsToRead(
 
 /**
  * Each thread's usage records from its sessions' pinned transcripts. A record counts once across all threads, for the
- * earliest provider thread that has it, as in T3's global dedupe.
+ * earliest provider thread that has it, merging later copies by taking each channel's maximum (or minimum for Grok),
+ * as in T3's global dedupe.
  */
 async function recordsByThread(
     found: Awaited<ReturnType<typeof sessionsToRead>>,
     pinned: PinnedTranscripts,
     trace: ReadTrace,
 ): Promise<Map<string, UsageRecord[]>> {
-    const keep = firstCopies();
+    const seen = new Map<string, { list: UsageRecord[]; index: number }>();
     const records = new Map<string, UsageRecord[]>();
     let work = 0;
 
@@ -255,11 +277,25 @@ async function recordsByThread(
                     await trace.pause();
                 }
 
-                if (!keep(record)) continue;
+                if (record.dedupeKey !== null) {
+                    const existing = seen.get(record.dedupeKey);
+
+                    if (existing !== undefined) {
+                        const held = existing.list[existing.index]!;
+
+                        existing.list[existing.index] =
+                            record.provider === 'grok'
+                                ? smallestGrokCopy(held, record)
+                                : mergeUsageCopies(held, record);
+                        continue;
+                    }
+                }
 
                 let list = records.get(thread);
 
                 if (!list) records.set(thread, (list = []));
+
+                if (record.dedupeKey !== null) seen.set(record.dedupeKey, { list, index: list.length });
 
                 list.push(record);
             }

@@ -1,71 +1,75 @@
-// Token usage from Claude Code transcripts and the transcript store over Claude and
-// Codex sessions, counted as T3 Code's usage page counts it. Ported from
-// pingdotgg/t3code main at f054d1b8018721bd997d99cbb918a7b17bf098a4:
+// Token usage from Claude Code transcripts and the transcript store over provider
+// sessions, counted as T3 Code's usage page counts it. Ported from
+// pingdotgg/t3code main at 7b89e29a6da8ce2dcb1ee1bb975f8ab0a440bbb6:
 // - apps/server/src/provider/Drivers/claudeUsage.ts: the Claude record rules (`parseClaudeRecord`);
 // - packages/provider-core/src/server/usage.ts: `tokenCount`;
 // - apps/server/src/usage/UsageService.ts: dedupe keys for a Codex session found in
 //   several files (`sharedSessions`);
-// - apps/server/src/usage/usageAggregation.ts: the global dedupe, first copy wins;
+// - apps/server/src/usage/usageAggregation.ts: global dedupe (`mergeUsageCopies`, `smallestGrokCopy`);
 // - packages/shared/src/usageMerge.ts: total tokens (`bucketTokens`).
-// codex-usage.ts holds the Codex record rules.
-// A Claude session's transcripts are <home>/projects/<cwd-slug>/<session>.jsonl and
-// <home>/projects/<cwd-slug>/<session>/subagents/agent-<id>.jsonl. A Codex session's
-// are <sessions>/<yyyy>/<mm>/<dd>/rollout-<time>-<session>.jsonl. Every read fails
-// soft: a missing or garbled transcript only leaves its records out. Nothing here reads
-// a file synchronously: a stats read lists its transcripts, then pins each one's records
-// with warmTranscripts, and counts from those alone.
+// codex-usage.ts holds the Codex record rules; provider-usage.ts holds Pi, Muse and Grok;
+// opencode-usage.ts holds OpenCode.
+// Every read fails soft: a missing or garbled transcript only leaves its records out.
+// Nothing here reads a file synchronously: a stats read lists its transcripts, then pins
+// each one's records with warmTranscripts, and counts from those alone.
 
 import { createReadStream } from 'node:fs';
 import { readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { codexLineParser } from './codex-usage.ts';
-import type { LineParser } from './codex-usage.ts';
 import { createReadTrace } from './read-trace.ts';
 import type { ReadTrace } from './read-trace.ts';
-import { isObject, parseTimestampMs } from './usage-record.ts';
-import type { UsageRecord } from './usage-record.ts';
+import { isObject, parseTimestampMs, recordTokens, tokenCount } from './usage-record.ts';
+import type { LineParser, UsageRecord } from './usage-record.ts';
 
 // Claude Code uses this model for local placeholders that never reached the API.
 const CLAUDE_SYNTHETIC_MODEL = '<synthetic>';
 
-function tokenCount(value: unknown): number {
-    return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.trunc(value) : 0;
+function cacheCreation1h(usage: Record<string, unknown>): { cacheCreation1hTokens?: number } {
+    const split = usage.cache_creation;
+
+    if (!isObject(split)) return {};
+
+    const tokens = tokenCount(split.ephemeral_1h_input_tokens);
+
+    return tokens > 0 ? { cacheCreation1hTokens: tokens } : {};
 }
 
-/** A transcript line's usage record, or null for any line T3 doesn't count. */
-export function parseClaudeLine(line: string): UsageRecord | null {
+/** A Claude transcript line's usage records, or empty for any line T3 doesn't count. */
+export function parseClaudeLine(line: string): readonly UsageRecord[] {
     let record: unknown;
 
     try {
         record = JSON.parse(line);
     } catch {
-        return null;
+        return [];
     }
 
-    if (!isObject(record) || record.type !== 'assistant') return null;
+    if (!isObject(record) || record.type !== 'assistant') return [];
 
     const message = record.message;
 
-    if (!isObject(message)) return null;
+    if (!isObject(message)) return [];
 
     const usage = message.usage;
 
-    if (!isObject(usage)) return null;
+    if (!isObject(usage)) return [];
 
     const timestampMs = parseTimestampMs(record.timestamp);
 
-    if (timestampMs === null) return null;
+    if (timestampMs === null) return [];
 
     const model = typeof message.model === 'string' ? message.model : '';
 
-    if (model.length === 0 || model === CLAUDE_SYNTHETIC_MODEL) return null;
+    if (model.length === 0 || model === CLAUDE_SYNTHETIC_MODEL) return [];
 
     const messageId = typeof message.id === 'string' ? message.id : null;
     const requestId = typeof record.requestId === 'string' ? record.requestId : null;
+    const dedupeKey = messageId === null && requestId === null ? null : `${messageId ?? ''}:${requestId ?? ''}`;
     const cost = record.costUSD;
 
-    return {
+    const executor: UsageRecord = {
         provider: 'claude',
         timestampMs,
         model,
@@ -78,44 +82,160 @@ export function parseClaudeLine(line: string): UsageRecord | null {
             // Anthropic folds thinking tokens into output and does not break them out.
             reasoningTokens: 0,
         },
+        ...cacheCreation1h(usage),
         reportedCostUsd: typeof cost === 'number' && Number.isFinite(cost) ? cost : null,
         speed: usage.speed === 'fast' ? 'fast' : 'standard',
-        dedupeKey: messageId === null && requestId === null ? null : `${messageId ?? ''}:${requestId ?? ''}`,
+        dedupeKey,
     };
+
+    // Top-level `usage` is the executor's alone. Advisor calls run on another model at its own rates
+    // and appear only in `iterations`, so each one is its own record under that model.
+    const records: UsageRecord[] = [executor];
+    const iterations: readonly unknown[] = Array.isArray(usage.iterations) ? usage.iterations : [];
+
+    for (const [index, iteration] of iterations.entries()) {
+        if (!isObject(iteration) || iteration.type !== 'advisor_message') continue;
+
+        const advisorModel = typeof iteration.model === 'string' ? iteration.model : '';
+
+        if (advisorModel.length === 0 || advisorModel === CLAUDE_SYNTHETIC_MODEL) continue;
+
+        records.push({
+            provider: 'claude',
+            timestampMs,
+            model: advisorModel,
+            sessionId: executor.sessionId,
+            totals: {
+                uncachedInputTokens: tokenCount(iteration.input_tokens),
+                cachedInputTokens: tokenCount(iteration.cache_read_input_tokens),
+                cacheCreationTokens: tokenCount(iteration.cache_creation_input_tokens),
+                outputTokens: tokenCount(iteration.output_tokens),
+                reasoningTokens: 0,
+            },
+            ...cacheCreation1h(iteration),
+            reportedCostUsd: null,
+            speed: executor.speed,
+            dedupeKey: dedupeKey === null ? null : `${dedupeKey}:advisor:${index}`,
+        });
+    }
+
+    return records;
 }
 
 // T3 only counts assistant lines with a usage object, so a line without the key needs no parsing.
-const claudeLineParser = (): LineParser => (line) => (line.includes('"usage"') ? parseClaudeLine(line) : null);
+const claudeLineParser = (): LineParser => (line) => (line.includes('"usage"') ? parseClaudeLine(line) : []);
 
 /** Total tokens as T3's usage page sums them: reasoning is inside output, so it isn't added again. */
 export function totalTokens(records: Iterable<UsageRecord>): number {
     let total = 0;
 
-    for (const { totals } of records) {
-        total +=
-            totals.uncachedInputTokens + totals.cachedInputTokens + totals.cacheCreationTokens + totals.outputTokens;
-    }
+    for (const { totals } of records) total += recordTokens(totals);
 
     return total;
 }
 
 /**
- * A filter keeping the first copy of each dedupe key across every record it is
- * given: Claude Code copies a message's records forward when a session is resumed
- * or forked, so one key turns up in several transcripts. Keyless records all count.
+ * Partial copies share a billed message's key: keep each token channel's maximum and the larger
+ * reported cost, and the first copy's time, model, session and speed so it stays in its bucket.
  */
-export function firstCopies(): (record: UsageRecord) => boolean {
-    const seen = new Set<string>();
+export function mergeUsageCopies(held: UsageRecord, copy: UsageRecord): UsageRecord {
+    const a = held.totals;
+    const b = copy.totals;
+    const reportedCostUsd =
+        held.reportedCostUsd === null || copy.reportedCostUsd === null
+            ? (held.reportedCostUsd ?? copy.reportedCostUsd)
+            : Math.max(held.reportedCostUsd, copy.reportedCostUsd);
+    const heldModelCalls = held.modelCalls ?? 0;
+    const copyModelCalls = copy.modelCalls ?? 0;
+    const modelCalls = Math.max(heldModelCalls, copyModelCalls);
 
-    return ({ dedupeKey }) => {
-        if (dedupeKey === null) return true;
+    if (
+        b.uncachedInputTokens <= a.uncachedInputTokens &&
+        b.cachedInputTokens <= a.cachedInputTokens &&
+        b.cacheCreationTokens <= a.cacheCreationTokens &&
+        b.outputTokens <= a.outputTokens &&
+        b.reasoningTokens <= a.reasoningTokens &&
+        (copy.cacheCreation1hTokens ?? 0) <= (held.cacheCreation1hTokens ?? 0) &&
+        copyModelCalls <= heldModelCalls &&
+        reportedCostUsd === held.reportedCostUsd
+    ) {
+        return held;
+    }
 
-        if (seen.has(dedupeKey)) return false;
+    const cacheCreation1hTokens = Math.max(held.cacheCreation1hTokens ?? 0, copy.cacheCreation1hTokens ?? 0);
 
-        seen.add(dedupeKey);
-
-        return true;
+    return {
+        ...held,
+        ...(cacheCreation1hTokens > 0 ? { cacheCreation1hTokens } : {}),
+        ...(modelCalls > 1 ? { modelCalls } : {}),
+        totals: {
+            uncachedInputTokens: Math.max(a.uncachedInputTokens, b.uncachedInputTokens),
+            cachedInputTokens: Math.max(a.cachedInputTokens, b.cachedInputTokens),
+            cacheCreationTokens: Math.max(a.cacheCreationTokens, b.cacheCreationTokens),
+            outputTokens: Math.max(a.outputTokens, b.outputTokens),
+            reasoningTokens: Math.max(a.reasoningTokens, b.reasoningTokens),
+        },
+        reportedCostUsd,
     };
+}
+
+/**
+ * Grok reports each turn once, complete, so real copies are equal. A larger one is a deleted
+ * transcript's pre-v17 maximum over turns that shared a prompt id, whichever source it came from.
+ */
+export function smallestGrokCopy(held: UsageRecord, copy: UsageRecord): UsageRecord {
+    const a = held.totals;
+    const b = copy.totals;
+    const reportedCostUsd =
+        held.reportedCostUsd === null || copy.reportedCostUsd === null
+            ? (held.reportedCostUsd ?? copy.reportedCostUsd)
+            : Math.min(held.reportedCostUsd, copy.reportedCostUsd);
+    const modelCalls =
+        held.modelCalls !== undefined && copy.modelCalls !== undefined
+            ? Math.min(held.modelCalls, copy.modelCalls)
+            : (held.modelCalls ?? copy.modelCalls);
+
+    return {
+        ...held,
+        ...(modelCalls !== undefined && modelCalls > 1 ? { modelCalls } : {}),
+        totals: {
+            uncachedInputTokens: Math.min(a.uncachedInputTokens, b.uncachedInputTokens),
+            cachedInputTokens: Math.min(a.cachedInputTokens, b.cachedInputTokens),
+            cacheCreationTokens: Math.min(a.cacheCreationTokens, b.cacheCreationTokens),
+            outputTokens: Math.min(a.outputTokens, b.outputTokens),
+            reasoningTokens: Math.min(a.reasoningTokens, b.reasoningTokens),
+        },
+        reportedCostUsd,
+    };
+}
+
+/**
+ * Deduplicates `records` by `dedupeKey` using T3's copy-merge rules: first copy wins attribution
+ * and metadata, later copies merge token/cost maxima (or minima for Grok). Keyless records all count.
+ */
+export function dedupeUsageRecords(records: Iterable<UsageRecord>): UsageRecord[] {
+    const kept: UsageRecord[] = [];
+    const seen = new Map<string, number>();
+
+    for (const record of records) {
+        if (record.dedupeKey === null) {
+            kept.push(record);
+            continue;
+        }
+
+        const index = seen.get(record.dedupeKey);
+
+        if (index === undefined) {
+            seen.set(record.dedupeKey, kept.length);
+            kept.push(record);
+        } else {
+            const held = kept[index]!;
+
+            kept[index] = record.provider === 'grok' ? smallestGrokCopy(held, record) : mergeUsageCopies(held, record);
+        }
+    }
+
+    return kept;
 }
 
 // Each transcript's records, kept until the file changes or a read no longer names it.
@@ -135,9 +255,9 @@ async function fileRecords({ path, parser }: TranscriptFile, trace: ReadTrace): 
     const parse = parser();
     const records: UsageRecord[] = [];
     const add = (line: string) => {
-        const record = parse(line);
+        const found = parse(line);
 
-        if (record) records.push(record);
+        if (found.length) records.push(...found);
     };
     const unfinished: string[] = [];
     const chunks = createReadStream(path, { encoding: 'utf8', highWaterMark: READ_BYTES })[
@@ -237,7 +357,7 @@ export interface SessionTranscripts {
     records(session: string, pinned: PinnedTranscripts): readonly (readonly UsageRecord[])[];
 }
 
-const pinnedLists = (files: readonly TranscriptFile[], { records }: PinnedTranscripts) =>
+export const pinnedLists = (files: readonly TranscriptFile[], { records }: PinnedTranscripts) =>
     files.map(({ path }) => records.get(path) ?? []);
 
 /** Lists the sessions under the Claude home `home`, each of its project folders once. */
@@ -277,7 +397,7 @@ export async function claudeSessions(home: string, trace: ReadTrace = createRead
 const ROLLOUT = /-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i;
 
 /** Every file under `dir`, in name order, depth first. */
-async function walk(dir: string, trace: ReadTrace): Promise<string[]> {
+export async function walk(dir: string, trace: ReadTrace): Promise<string[]> {
     const found: string[] = [];
     let entries;
 
@@ -332,7 +452,7 @@ function keyCopiedSessions(files: readonly (readonly UsageRecord[])[]): readonly
         const occurrences = new Map<string, number>();
 
         return records.map((record) => {
-            if (!shared.has(record.sessionId)) return record;
+            if (!shared.has(record.sessionId) || record.dedupeKey !== null) return record;
 
             const key = JSON.stringify([
                 record.provider,

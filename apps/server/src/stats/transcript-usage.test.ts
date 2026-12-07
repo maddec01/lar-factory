@@ -7,7 +7,7 @@ import { assistant, claudeHome, codexHome, codexSession, codexTokens } from '../
 import {
     claudeSessions,
     codexSessions,
-    firstCopies,
+    dedupeUsageRecords,
     parseClaudeLine,
     totalTokens,
     warmTranscripts,
@@ -53,7 +53,7 @@ function claudeLine(overrides: {
 }
 
 test("a Claude record gives T3's token categories, model, speed and dedupe key", () => {
-    const record = parseClaudeLine(claudeLine({ messageId: 'msg_1', contentType: 'text' }));
+    const [record] = parseClaudeLine(claudeLine({ messageId: 'msg_1', contentType: 'text' }));
 
     assert.deepEqual(record, {
         provider: 'claude',
@@ -72,33 +72,86 @@ test("a Claude record gives T3's token categories, model, speed and dedupe key",
         dedupeKey: 'msg_1:',
     });
     assert.equal(
-        parseClaudeLine(claudeLine({ messageId: 'msg_1', contentType: 'text', speed: 'fast' }))?.speed,
+        parseClaudeLine(claudeLine({ messageId: 'msg_1', contentType: 'text', speed: 'fast' }))[0]?.speed,
         'fast',
     );
 
     const withRequest = JSON.parse(claudeLine({ messageId: 'msg_1', contentType: 'text' }));
 
     assert.equal(
-        parseClaudeLine(JSON.stringify({ ...withRequest, requestId: 'req_1', costUSD: 0.42 }))?.dedupeKey,
+        parseClaudeLine(JSON.stringify({ ...withRequest, requestId: 'req_1', costUSD: 0.42 }))[0]?.dedupeKey,
         'msg_1:req_1',
     );
     assert.equal(
-        parseClaudeLine(JSON.stringify({ ...withRequest, requestId: 'req_1', costUSD: 0.42 }))?.reportedCostUsd,
+        parseClaudeLine(JSON.stringify({ ...withRequest, requestId: 'req_1', costUSD: 0.42 }))[0]?.reportedCostUsd,
         0.42,
     );
 });
 
-test('every content block of one message has the same dedupe key, so its usage counts once', () => {
-    const text = parseClaudeLine(claudeLine({ messageId: 'msg_2', contentType: 'text' }))!;
-    const toolUse = parseClaudeLine(claudeLine({ messageId: 'msg_2', contentType: 'tool_use' }))!;
+test('every content block of one message has the same dedupe key, merging channel maxima', () => {
+    const [text] = parseClaudeLine(claudeLine({ messageId: 'msg_2', contentType: 'text', outputTokens: 10 }));
+    const [toolUse] = parseClaudeLine(claudeLine({ messageId: 'msg_2', contentType: 'tool_use', outputTokens: 286 }));
 
-    assert.equal(text.dedupeKey, toolUse.dedupeKey);
+    assert.equal(text!.dedupeKey, toolUse!.dedupeKey);
 
-    const keep = firstCopies();
-    const kept = [text, toolUse].filter(keep);
+    const kept = dedupeUsageRecords([text!, toolUse!]);
 
     assert.equal(kept.length, 1);
     assert.equal(totalTokens(kept), 2 + 1000 + 66818 + 286, "T3's total for the message");
+});
+
+test('a Claude assistant line records 1h cache writes and separate advisor iteration records', () => {
+    const line = JSON.stringify({
+        type: 'assistant',
+        timestamp: '2026-08-07T04:05:13.944Z',
+        sessionId: 'sess-1',
+        requestId: 'req_9',
+        message: {
+            id: 'msg_9',
+            model: 'claude-sonnet-4-6',
+            usage: {
+                input_tokens: 100,
+                cache_read_input_tokens: 200,
+                cache_creation_input_tokens: 500,
+                cache_creation: { ephemeral_1h_input_tokens: 300 },
+                output_tokens: 50,
+                iterations: [
+                    {
+                        type: 'advisor_message',
+                        model: 'claude-opus-4-6',
+                        input_tokens: 10,
+                        cache_read_input_tokens: 20,
+                        cache_creation_input_tokens: 30,
+                        cache_creation: { ephemeral_1h_input_tokens: 15 },
+                        output_tokens: 40,
+                    },
+                    { type: 'other_iteration', model: 'claude-opus-4-6', input_tokens: 999 },
+                ],
+            },
+        },
+    });
+    const records = parseClaudeLine(line);
+
+    assert.equal(records.length, 2);
+    assert.equal(records[0]?.cacheCreation1hTokens, 300);
+    assert.equal(records[0]?.dedupeKey, 'msg_9:req_9');
+    assert.deepEqual(records[1], {
+        provider: 'claude',
+        timestampMs: Date.parse('2026-08-07T04:05:13.944Z'),
+        model: 'claude-opus-4-6',
+        sessionId: 'sess-1',
+        totals: {
+            uncachedInputTokens: 10,
+            cachedInputTokens: 20,
+            cacheCreationTokens: 30,
+            outputTokens: 40,
+            reasoningTokens: 0,
+        },
+        cacheCreation1hTokens: 15,
+        reportedCostUsd: null,
+        speed: 'standard',
+        dedupeKey: 'msg_9:req_9:advisor:0',
+    });
 });
 
 test("a session's records come from its own transcript and its subagents' transcripts", async (t) => {

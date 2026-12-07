@@ -54,7 +54,7 @@ test('a Codex record takes its model from the preceding turn context, and input 
     parseCodexLine(sessionMeta, state);
     parseCodexLine(turnContext, state);
 
-    const record = parseCodexLine(tokenCount(19239, 11008, 299, 116), state);
+    const [record] = parseCodexLine(tokenCount(19239, 11008, 299, 116), state);
 
     assert.deepEqual(record, {
         provider: 'codex',
@@ -79,8 +79,8 @@ test('a repeated Codex token_count is skipped, so deltas are not counted twice',
     const state = initialCodexScanState();
 
     parseCodexLine(turnContext, state);
-    assert.notEqual(parseCodexLine(tokenCount(100, 0, 10, 0), state), null);
-    assert.equal(parseCodexLine(tokenCount(100, 0, 10, 0), state), null);
+    assert.equal(parseCodexLine(tokenCount(100, 0, 10, 0), state).length, 1);
+    assert.equal(parseCodexLine(tokenCount(100, 0, 10, 0), state).length, 0);
 });
 
 test('stale Codex requests are ignored, equal requests count when totals advance, and the tier follows thread settings', () => {
@@ -90,16 +90,16 @@ test('stale Codex requests are ignored, equal requests count when totals advance
 
     const request = counters(100, 20);
 
-    assert.equal(parseCodexLine(counted(request, request), state)?.totals.outputTokens, 20);
-    assert.equal(parseCodexLine(counted(counters(20, 5), request), state), null);
-    assert.equal(
+    assert.equal(parseCodexLine(counted(request, request), state)[0]?.totals.outputTokens, 20);
+    assert.deepEqual(parseCodexLine(counted(counters(20, 5), request), state), []);
+    assert.deepEqual(
         parseCodexLine(
             counted({ ...counters(0, 0), total_tokens: 20330 }, request, { model_context_window: 258400 }),
             state,
         ),
-        null,
+        [],
     );
-    assert.equal(parseCodexLine(counted(request, counters(200, 40)), state)?.totals.outputTokens, 20);
+    assert.equal(parseCodexLine(counted(request, counters(200, 40)), state)[0]?.totals.outputTokens, 20);
     for (const [index, tier] of ['priority', 'ultrafast'].entries()) {
         parseCodexLine(JSON.stringify({ type: 'turn_context', payload: { model: 'gpt-6-astra' } }), state);
         parseCodexLine(
@@ -110,7 +110,7 @@ test('stale Codex requests are ignored, equal requests count when totals advance
             state,
         );
 
-        const record = parseCodexLine(counted(request, counters(100 * (index + 3), 20 * (index + 3))), state);
+        const [record] = parseCodexLine(counted(request, counters(100 * (index + 3), 20 * (index + 3))), state);
 
         assert.equal(record?.model, 'gpt-6-astra');
         assert.equal(record?.speed, tier === 'priority' ? 'fast' : 'ultrafast');
@@ -144,25 +144,26 @@ test('a forked Codex rollout drops its re-stamped copied burst and keeps its own
     parseCodexLine(forkMeta({ id: 'child', timestamp: forkInstant, forkedFromId: 'parent' }), state);
     parseCodexLine(forkMeta({ id: 'parent', timestamp: forkInstant }), state);
     parseCodexLine(stamped(forkInstant, turnContext), state);
-    assert.equal(
+    assert.deepEqual(
         parseCodexLine(stamped('2026-08-01T05:00:00.001Z', counted(counters(100, 10), counters(100, 10))), state),
-        null,
+        [],
     );
-    assert.equal(
+    assert.deepEqual(
         parseCodexLine(stamped('2026-08-01T05:00:00.002Z', counted(counters(200, 20), counters(300, 30))), state),
-        null,
+        [],
     );
 
-    const real = parseCodexLine(
+    const [real] = parseCodexLine(
         stamped('2026-08-01T05:00:06.000Z', counted(counters(200, 20), counters(500, 50))),
         state,
     );
 
     assert.equal(real?.sessionId, 'child');
     assert.equal(real?.totals.outputTokens, 20);
-    assert.notEqual(
-        parseCodexLine(stamped('2026-08-01T05:00:06.100Z', counted(counters(400, 40), counters(900, 90))), state),
-        null,
+    assert.equal(
+        parseCodexLine(stamped('2026-08-01T05:00:06.100Z', counted(counters(400, 40), counters(900, 90))), state)
+            .length,
+        1,
     );
     assert.equal(state.malformedRecords, 0);
 
@@ -170,9 +171,9 @@ test('a forked Codex rollout drops its re-stamped copied burst and keeps its own
 
     parseCodexLine(forkMeta({ id: 'child', timestamp: forkInstant, spawnParentId: 'parent' }), spawned);
     parseCodexLine(stamped(forkInstant, turnContext), spawned);
-    assert.equal(
+    assert.deepEqual(
         parseCodexLine(stamped('2026-08-01T05:00:00.001Z', tokenCount(100, 0, 10, 0)), spawned),
-        null,
+        [],
         'a subagent spawn is a fork too',
     );
 
@@ -180,9 +181,54 @@ test('a forked Codex rollout drops its re-stamped copied burst and keeps its own
 
     parseCodexLine(forkMeta({ id: 'root', timestamp: '2026-08-01T05:00:00.000Z' }), root);
     parseCodexLine(stamped('2026-08-01T05:00:00.100Z', turnContext), root);
-    assert.notEqual(
-        parseCodexLine(stamped('2026-08-01T05:00:00.200Z', tokenCount(100, 0, 10, 0)), root),
-        null,
+    assert.equal(
+        parseCodexLine(stamped('2026-08-01T05:00:00.200Z', tokenCount(100, 0, 10, 0)), root).length,
+        1,
         'a rollout that is no fork drops nothing',
     );
+});
+
+test('identified Codex token_usage_record entries supersede snapshots, and anonymous ones bridge cumulative gaps', () => {
+    const state = initialCodexScanState();
+
+    parseCodexLine(sessionMeta, state);
+    parseCodexLine(turnContext, state);
+
+    const ledgerLine = (timestamp: string, usage: ReturnType<typeof counters>, responseId?: string) =>
+        JSON.stringify({
+            type: 'token_usage_record',
+            timestamp,
+            payload: {
+                ...(responseId === undefined ? {} : { response_id: responseId }),
+                usage,
+            },
+        });
+
+    // Identified ledger record emits immediately with a response_id dedupeKey; following token_count is suppressed.
+    const [identified] = parseCodexLine(ledgerLine('2026-08-01T05:17:50.000Z', counters(100, 20), 'resp_1'), state);
+
+    assert.equal(identified?.dedupeKey, JSON.stringify(['codex', '019fbbc1-b12c-7360-a685-28c181f0025f', 'resp_1']));
+    assert.equal(identified?.totals.uncachedInputTokens, 100);
+    assert.deepEqual(
+        parseCodexLine(stamped('2026-08-01T05:17:51.000Z', counted(counters(100, 20), counters(100, 20))), state),
+        [],
+        'token_count suppressed while request ledger is active',
+    );
+
+    // New turn resets ledger mode; two anonymous token_usage_records are bridged by the cumulative snapshot.
+    parseCodexLine(turnContext, state);
+    assert.deepEqual(parseCodexLine(ledgerLine('2026-08-01T05:18:00.000Z', counters(50, 10)), state), []);
+    assert.deepEqual(parseCodexLine(ledgerLine('2026-08-01T05:18:01.000Z', counters(70, 15)), state), []);
+
+    const bridged = parseCodexLine(
+        stamped('2026-08-01T05:18:02.000Z', counted(counters(70, 15), counters(220, 45))),
+        state,
+    );
+
+    assert.equal(bridged.length, 2);
+    assert.deepEqual(
+        bridged.map((r) => r.totals.uncachedInputTokens),
+        [50, 70],
+    );
+    assert.equal(state.malformedRecords, 0);
 });

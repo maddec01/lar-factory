@@ -1,11 +1,11 @@
 import { isRecord, type ModelSelectionOption } from '@lar-factory/shared';
-import { executionSettingsOf } from '@lar-factory/shared/execution-target';
+import { executionSettingsOf, REASONING_EFFORT_OPTION_IDS } from '@lar-factory/shared/execution-target';
 import type { ExecutionModel } from '@lar-factory/shared/execution-target';
 import type { ExecutionSettings, RoleRun, RoleRunFinish } from '@lar-factory/shared/run-settings';
 
 import { executionSettings, runText } from './run-settings-input.ts';
 
-const EFFORT_OPTIONS = new Set(['effort', 'reasoningEffort']);
+const EFFORT_OPTIONS = new Set(REASONING_EFFORT_OPTION_IDS);
 
 /** Accept the structured tool payload or its MCP structuredContent envelope, never agent-authored selections. */
 function payload(input: unknown): Record<string, unknown> {
@@ -131,8 +131,7 @@ function roleFinishMismatch(
             requested.effort !== null &&
             actualModel === `${requestedModel}-${requested.effort}`
         ) {
-            suffixOptions.add('effort');
-            suffixOptions.add('reasoningEffort');
+            for (const id of EFFORT_OPTIONS) suffixOptions.add(id);
         }
 
         if (suffixOptions.size === 0) return mismatch();

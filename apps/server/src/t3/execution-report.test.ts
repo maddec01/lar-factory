@@ -37,3 +37,42 @@ it('interrupts a mismatched live run, reports requested versus actual, and expos
         expect.objectContaining({ type: 'run.interrupt', threadId: 'thread', runId: 'run' }),
     );
 });
+
+it('accepts thought_level and rejects conflicting reasoning effort options', async () => {
+    const agSelection = {
+        instanceId: 'antigravity',
+        model: 'gemini-4-neon',
+        options: [{ id: 'thought_level', value: 'medium' }],
+    };
+    const agProjection = {
+        thread: { id: 'thread', modelSelection: agSelection },
+        runs: [{ id: 'run', status: 'running', modelSelection: agSelection }],
+    };
+
+    expect(executionReport(agProjection, 'thread')).toEqual({
+        source: 't3',
+        reference: 'run',
+        actual: { model: { instanceId: 'antigravity', model: 'gemini-4-neon' }, effort: 'medium', options: [] },
+    });
+    expect(
+        executionReport(
+            {
+                thread: { id: 'thread', modelSelection: agSelection },
+                runs: [
+                    {
+                        id: 'run',
+                        status: 'running',
+                        modelSelection: {
+                            ...agSelection,
+                            options: [
+                                { id: 'thought_level', value: 'medium' },
+                                { id: 'effort', value: 'high' },
+                            ],
+                        },
+                    },
+                ],
+            },
+            'thread',
+        ),
+    ).toBeNull();
+});

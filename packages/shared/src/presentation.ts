@@ -24,6 +24,7 @@ import {
     openQuestionThread,
     stoppedRunThread,
 } from './domain.ts';
+import { reasoningEffortOption } from './execution-target.ts';
 import { type OperationAccess } from './model-settings.ts';
 
 /** Each kind of read as the board says it. */
@@ -151,7 +152,7 @@ export function t3DefaultDetail(data: NamedModels, selection: ModelSelection | u
 
     const group = data.modelChoices.find((g) => g.instanceId === selection.instanceId);
     const model = modelDisplayName(data, selection.model, selection.instanceId);
-    const effort = selection.options?.find((o) => o.id === 'effort' || o.id === 'reasoningEffort')?.value;
+    const effort = reasoningEffortOption(selection.options)?.value;
     const name = `${group?.name ?? selection.instanceId} ${model}`;
 
     return typeof effort === 'string' ? `${name}, ${effort}` : name;

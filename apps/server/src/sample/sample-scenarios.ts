@@ -7,13 +7,14 @@
 
 import type { BoardData, Item, ItemThread, LinkedPr } from '@lar-factory/shared';
 
-/** The sample controls that put the desk's other waits in place, in order, once the sample board runs. */
+/** The sample controls that put the desk's other waits and unlisted-ticket work in place once the sample board runs. */
 export const SAMPLE_DESK_SCENARIOS: Record<string, unknown>[] = [
     { action: 'tool-approval', change: 'seed' },
     { action: 'brief-approval' },
     { action: 'failed-outcome' },
     { action: 'retro', change: 'seed' },
     { action: 'growing-concept' },
+    { action: 'unlisted-azure-ticket' },
 ];
 
 /** Items the scenarios leave out, so the lanes hold one example of each case rather than many alike. */

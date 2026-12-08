@@ -1,7 +1,21 @@
 import type { LinkedPr } from '@lar-factory/shared';
-import { expect, test, vi } from 'vite-plus/test';
+import { afterEach, expect, test, vi } from 'vite-plus/test';
 
+vi.mock('../tools/run-tool.ts', () => ({
+    runTool: vi.fn(),
+}));
+
+import { runTool } from '../tools/run-tool.ts';
+import { lookUpTools } from '../tools/tools.ts';
 import { readGithubPrLoop } from './github-pr-loop.ts';
+import { invalidateGitHubAuthCache } from './github.ts';
+
+afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    vi.mocked(runTool).mockReset();
+    invalidateGitHubAuthCache();
+});
 
 const head = 'a'.repeat(40);
 const base = 'b'.repeat(40);
@@ -53,7 +67,7 @@ function fixture() {
     const run = vi.fn(async (args: string[]): Promise<string> => {
         const path = args.find((a) => a.startsWith('repos/')) ?? '';
 
-        if (args[1] === 'graphql' && args.some((arg) => arg.includes('reviewThreads')))
+        if (args.includes('graphql') && args.some((arg) => arg.includes('reviewThreads')))
             return JSON.stringify({
                 data: {
                     repository: {
@@ -76,7 +90,7 @@ function fixture() {
                 },
             });
 
-        if (args[1] === 'graphql') return JSON.stringify({ data: { repository: { pullRequest: evidence } } });
+        if (args.includes('graphql')) return JSON.stringify({ data: { repository: { pullRequest: evidence } } });
 
         if (path.includes('/permission'))
             return JSON.stringify({ permission: path.includes('outsider') ? 'read' : 'write' });
@@ -236,4 +250,92 @@ test('only a recorded agent reply on the specific inline comment counts as handl
 
     expect(result.repliedTo).toEqual(['inline:5']);
     expect(result.events.map((e) => e.id)).toEqual(['inline:5', 'inline:7']);
+});
+
+test('PR loop routes GraphQL reads through the in-process HTTP client and pins github.com on companion gh REST calls under conflicting GH_HOST', async () => {
+    const f = fixture();
+    const ghCalls: string[][] = [];
+
+    vi.mocked(runTool).mockImplementation(async (file, args) => {
+        if (file !== process.execPath) return { code: 0, stdout: '', stderr: '', detail: '' };
+
+        ghCalls.push(args);
+
+        if (args[0] === 'auth' && args[1] === 'token') {
+            expect(args).toEqual(['auth', 'token', '--hostname', 'github.com']);
+
+            return { code: 0, stdout: 'loop-token\n', stderr: '', detail: '' };
+        }
+
+        if (args[0] === 'api') {
+            expect(args[1]).toBe('--hostname');
+            expect(args[2]).toBe('github.com');
+            expect(args).not.toContain('graphql');
+
+            const path = args.find((a) => a.startsWith('repos/')) ?? '';
+
+            if (path.includes('/permission')) {
+                return {
+                    code: 0,
+                    stdout: JSON.stringify({ permission: path.includes('outsider') ? 'read' : 'write' }),
+                    stderr: '',
+                    detail: '',
+                };
+            }
+
+            if (path.includes('/issues/4/comments?'))
+                return { code: 0, stdout: JSON.stringify([f.data.comments]), stderr: '', detail: '' };
+
+            return { code: 0, stdout: '[[]]', stderr: '', detail: '' };
+        }
+
+        throw new Error(`Unexpected gh args: ${args.join(' ')}`);
+    });
+
+    await lookUpTools({ ...process.env, GH_PATH: process.execPath }, false);
+    vi.stubEnv('GH_PATH', process.execPath);
+    vi.stubEnv('GH_HOST', 'ghe.example.com');
+    vi.stubEnv('GH_TOKEN', '');
+    vi.stubEnv('GITHUB_TOKEN', '');
+
+    const graphqlQueries: string[] = [];
+
+    vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+
+        expect(url).toBe('https://api.github.com/graphql');
+        expect(((init?.headers ?? {}) as Record<string, string>).Authorization).toBe('Bearer loop-token');
+
+        const payload = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as { query: string };
+
+        graphqlQueries.push(payload.query);
+
+        if (payload.query.includes('reviewThreads')) {
+            return new Response(
+                JSON.stringify({
+                    data: {
+                        repository: {
+                            pullRequest: {
+                                reviewThreads: { nodes: [], pageInfo: { hasNextPage: false, endCursor: '' } },
+                            },
+                        },
+                    },
+                }),
+                { status: 200 },
+            );
+        }
+
+        return new Response(JSON.stringify({ data: { repository: { pullRequest: f.evidence } } }), { status: 200 });
+    });
+
+    const result = await readGithubPrLoop('o/r', 4, pr, saved());
+
+    expect(result.required).toBe('green');
+    expect(graphqlQueries.length).toBeGreaterThanOrEqual(3);
+
+    const apiCalls = ghCalls.filter((args) => args[0] === 'api');
+
+    expect(apiCalls.length).toBeGreaterThanOrEqual(4);
+    expect(apiCalls.every((args) => args[1] === '--hostname' && args[2] === 'github.com')).toBe(true);
+    expect(apiCalls.filter((args) => args.includes('graphql'))).toEqual([]);
 });

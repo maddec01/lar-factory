@@ -22,37 +22,6 @@ for (const { content } of options.items ?? []) {
 delete options.items;
 
 const output = (value) => process.stdout.write(JSON.stringify(value));
-/** An issue as the board query reads it: no body, and its linked PRs by id without body or merge time. */
-const read = (content) => ({
-    ...content,
-    body: undefined,
-    ...(content.closedByPullRequestsReferences && {
-        closedByPullRequestsReferences: {
-            nodes: content.closedByPullRequestsReferences.nodes.map(({ body: _body, mergedAt: _mergedAt, ...pr }) => ({
-                ...pr,
-                id: pr.id ?? pr.url,
-            })),
-        },
-    }),
-});
-/** A closed issue as the light queries read it: its close, its labels, and its parent's id and labels. */
-const lightIssue = (issue) => {
-    const parent =
-        issue.parent &&
-        (options.repoIssues?.[issue.parent.repository.nameWithOwner] ?? []).find(
-            (p) => p.number === issue.parent.number,
-        );
-
-    return {
-        id: issue.id,
-        closedAt: issue.closedAt ?? null,
-        stateReason: issue.stateReason ?? null,
-        labels: issue.labels,
-        parent: issue.parent
-            ? { id: parent?.id ?? `I_${issue.parent.number}`, labels: parent?.labels ?? { nodes: [] } }
-            : null,
-    };
-};
 
 // GitHub's rate_limit costs no quota, so it stays out of the calls the tests count. options.remaining sets what is left.
 if (args[0] === 'api' && args[1] === 'rate_limit') {
@@ -65,6 +34,15 @@ if (args[0] === 'api' && args[1] === 'rate_limit') {
 }
 
 fs.appendFileSync(process.env.FAKE_GH_STATE + '.calls', JSON.stringify(args) + '\n');
+
+if (args[0] === 'api' && args[1] === '--hostname') {
+    if (args[2] !== 'github.com') {
+        process.stderr.write('expected --hostname github.com\n');
+        process.exit(1);
+    }
+
+    args.splice(1, 2);
+}
 
 const WORKFLOW_LABELS = [
     'bug',
@@ -346,114 +324,8 @@ const main = async () => {
     if (args[0] === 'pr' && args[1] === 'view')
         return void process.stdout.write(`${options.prs?.[args[2]] ?? 'OPEN'}\n`);
 
-    if (args[1] === 'graphql') {
-        if (options.readHold) {
-            fs.appendFileSync(process.env.FAKE_GH_STATE + '.calls', '["read-held"]\n');
-
-            while (!fs.existsSync(options.readHold)) await new Promise((resolve) => setTimeout(resolve, 50));
-        }
-
-        if (options.fail === 'read') {
-            process.stderr.write('HTTP 502: Bad Gateway');
-            process.exitCode = 1;
-
-            return;
-        }
-
-        // A search for a repository's issues closed in a close-date range, `closed:<from>..<to>` or `closed:>=<from>`, read
-        // light; options.unindexed names the issues the search index doesn't list yet.
-        const q = args.find((a) => a.startsWith('q='))?.slice(2) ?? '';
-
-        if (args.some((a) => a.includes('search(type: ISSUE')) && q.includes('is:closed')) {
-            const [from, to] = /closed:(?:>=)?(\S+?)(?:\.\.(\S+))?(?:\s|$)/.exec(q).slice(1);
-            const nodes = (options.repoIssues?.[/repo:(\S+)/.exec(q)[1]] ?? [])
-                .filter(
-                    (issue) =>
-                        issue.state === 'CLOSED' &&
-                        issue.closedAt &&
-                        Date.parse(issue.closedAt) >= Date.parse(from) &&
-                        (!to || Date.parse(issue.closedAt) <= Date.parse(to)) &&
-                        !options.unindexed?.includes(issue.id),
-                )
-                .map(lightIssue);
-
-            return output({ data: { search: { pageInfo: { hasNextPage: false, endCursor: null }, nodes } } });
-        }
-
-        if (args.some((a) => a.includes('search(type: ISSUE'))) {
-            const label = ['build', 'blocked', 'active'].find((l) => args.some((a) => a.includes(`label:${l} `)));
-            const nodes = { build: options.builds, blocked: options.blocked, active: options.active }[label];
-
-            return output({
-                data: { search: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: nodes ?? [] } },
-            });
-        }
-
-        // Linked PRs by node id, a PR's url when the test gave it no id, with only their body and merge time; the reads
-        // below leave both out, as the real board query does.
-        if (args.some((a) => a.includes('... on PullRequest { id body mergedAt }'))) {
-            const ids = args.filter((a) => a.startsWith('ids[]=')).map((a) => a.slice('ids[]='.length));
-            const prs = Object.values(options.repoIssues ?? {})
-                .flat()
-                .flatMap((c) => c?.closedByPullRequestsReferences?.nodes ?? []);
-            const nodes = ids
-                .map((id) => prs.find((pr) => (pr.id ?? pr.url) === id))
-                .map((pr) => pr && { id: pr.id ?? pr.url, body: pr.body, mergedAt: pr.mergedAt ?? null });
-
-            return output({ data: { nodes } });
-        }
-
-        // A repository's issues: options.repoIssues holds each repository's, by owner/name, in either state. The open page
-        // reads them in full; the light page of closed ones, which reads no sub-issues, gets each one's close, labels, and
-        // its parent's id and labels.
-        if (args.some((a) => a.includes('repository(owner:'))) {
-            const value = (key) => args.find((a) => a.startsWith(`${key}=`))?.slice(key.length + 1);
-            const light = !args.some((a) => a.includes('subIssues('));
-            const state = light ? 'CLOSED' : 'OPEN';
-            const since = value('since');
-            const issues = options.repoIssues?.[`${value('owner')}/${value('name')}`] ?? [];
-            const nodes = issues
-                .filter((issue) => issue.state === state && (!since || issue.updatedAt >= since))
-                .map((issue) => (light ? lightIssue(issue) : read(issue)));
-
-            return output({
-                data: { repository: { issues: { pageInfo: { hasNextPage: false, endCursor: null }, nodes } } },
-            });
-        }
-
-        // Repository issues by node id, read in full without their bodies; an id no issue has resolves to null.
-        if (args.some((a) => a.includes('nodes(ids:') && a.includes('subIssues('))) {
-            const ids = args.filter((a) => a.startsWith('ids[]=')).map((a) => a.slice('ids[]='.length));
-            const issues = Object.values(options.repoIssues ?? {}).flat();
-
-            return output({
-                data: {
-                    nodes: ids
-                        .map((id) => issues.find((issue) => issue.id === id))
-                        .map((issue) => (issue ? read(issue) : null)),
-                },
-            });
-        }
-
-        // One item's details by node id: options.details holds each item's node, by id; an item it doesn't name is not found.
-        if (args.some((a) => a.includes('node(id:'))) {
-            const id = args.find((a) => a.startsWith('id='))?.slice('id='.length);
-
-            return output({ data: { node: options.details?.[id] ?? null } });
-        }
-
-        // Dossier bodies by node id; repository issue reads leave bodies out, as the real query does.
-        if (args.some((a) => a.includes('nodes(ids:'))) {
-            const ids = args.filter((a) => a.startsWith('ids[]=')).map((a) => a.slice('ids[]='.length));
-            const contents = Object.values(options.repoIssues ?? {}).flat();
-            const nodes = ids
-                .map((id) => contents.find((c) => c?.id === id))
-                .map((c) => c && { id: c.id, body: c.body ?? '' });
-
-            return output({ data: { nodes } });
-        }
-
-        throw new Error('Unexpected fake GraphQL query');
+    if (args[0] === 'api' && args[1] === 'graphql') {
+        throw new Error('Unexpected gh api graphql call; GraphQL reads must use the in-process HTTP client');
     }
 
     // REST issue reads include the native type and original body used by picking and structural recovery.

@@ -65,18 +65,15 @@ test("a dossier's map and every item's blockers reach the page; only the bodies 
     assert.ok(!('map' in plain!) && !('body' in plain!), 'a feature gets no map and no body');
     assert.ok(!('map' in child!) && !('body' in child!), 'nor does a part');
 
-    const bodyReads = (await board.calls()).filter((args) =>
-        args.some((a) => a.includes('nodes(ids:') && a.includes('id body }')),
+    const bodyReads = (await board.httpCalls()).filter(
+        (entry) =>
+            entry[0] === 'http-graphql' && !!entry[1]?.includes('nodes(ids:') && !!entry[1]?.includes('id body }'),
     );
 
-    assert.equal(
-        bodyReads.filter((args) => args.some((a) => a.includes('id body }'))).length,
-        1,
-        "one query reads the dossiers' bodies",
-    );
+    assert.equal(bodyReads.length, 1, "one query reads the dossiers' bodies");
     assert.deepEqual(
-        bodyReads[0]!.filter((a) => a.startsWith('ids[]=')),
-        ['ids[]=I_1', 'ids[]=I_3'],
+        (JSON.parse(bodyReads[0]![2]!) as { ids?: string[] }).ids,
+        ['I_1', 'I_3'],
         'it asks for the concept and the parent only',
     );
 });
@@ -101,8 +98,8 @@ test("a provider pass reads each record's ticket once: its Spec read also gives 
 
     assert.ok(reads.length > 0);
     assert.deepEqual(
-        new Set(reads.map((args) => args.slice(0, 2).join(' '))),
-        new Set(['api repos/maddec01/lar-factory/issues/12']),
+        new Set(reads.map((args) => args.slice(0, 4).join(' '))),
+        new Set(['api --hostname github.com repos/maddec01/lar-factory/issues/12']),
     );
     assert.equal(records.observations(board.id(12)).find((o) => o.of === 'ticket')?.state, 'open');
 });

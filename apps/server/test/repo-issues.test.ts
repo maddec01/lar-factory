@@ -39,9 +39,12 @@ const appleRef = (number: number, state: 'OPEN' | 'CLOSED') => ({
 
 /** The node ids the board read in full by id, across every call. */
 const readInFull = async (board: Board) =>
-    (await board.calls())
-        .filter((args) => args.some((a) => a.includes('nodes(ids:') && a.includes('subIssues(')))
-        .flatMap((args) => args.filter((a) => a.startsWith('ids[]=')).map((a) => a.slice('ids[]='.length)));
+    (await board.httpCalls())
+        .filter(
+            (entry) =>
+                entry[0] === 'http-graphql' && !!entry[1]?.includes('nodes(ids:') && !!entry[1]?.includes('subIssues('),
+        )
+        .flatMap((entry) => (JSON.parse(entry[2]!) as { ids?: string[] }).ids ?? []);
 
 test('closed issues are paged light and only the kept ones read in full: a closed slice of a build never is, a closed sub-issue of a concept is', async (t) => {
     const repoIssues = {
@@ -75,12 +78,15 @@ test('closed issues are paged light and only the kept ones read in full: a close
         'a slice whose build was not read stays; one closed as not planned is never read',
     );
 
-    const closedPages = (await board.calls()).filter((args) =>
-        args.some((a) => a.includes('states: [CLOSED]') || a.includes('is:closed')),
+    const closedPages = (await board.httpCalls()).filter(
+        (entry) =>
+            entry[0] === 'http-graphql' &&
+            (!!entry[1]?.includes('states: [CLOSED]') ||
+                String((JSON.parse(entry[2]!) as { q?: string }).q ?? '').includes('is:closed')),
     );
 
     assert.ok(
-        closedPages.length > 0 && closedPages.every((args) => !args.some((a) => a.includes('subIssues('))),
+        closedPages.length > 0 && closedPages.every((entry) => !entry[1]?.includes('subIssues(')),
         'closed pages read no sub-issues',
     );
 });
@@ -108,16 +114,22 @@ test("closed issues are searched in close-date ranges at once, and one the searc
         ],
     );
 
-    const ranges = (await board.calls()).flatMap((args) =>
-        args.filter((a) => a.startsWith('q=') && a.includes('is:closed')).map((a) => /closed:(\S+)/.exec(a)![1]),
-    );
+    const ranges = (await board.httpCalls()).flatMap((entry) => {
+        if (entry[0] !== 'http-graphql') return [];
+
+        const q = String((JSON.parse(entry[2]!) as { q?: string }).q ?? '');
+
+        return q.includes('is:closed') ? [/closed:(\S+)/.exec(q)![1]] : [];
+    });
 
     assert.equal(new Set(ranges).size, 10, 'one search per tenth of the week');
 
-    const recent = (await board.calls()).filter((args) => args.some((a) => a.includes('states: [CLOSED]')));
+    const recent = (await board.httpCalls()).filter(
+        (entry) => entry[0] === 'http-graphql' && !!entry[1]?.includes('states: [CLOSED]'),
+    );
 
     assert.equal(recent.length, 1, 'one page of the closed issues updated last, never paged');
-    assert.ok(recent[0]!.some((a) => a.includes('UPDATED_AT')));
+    assert.ok(recent[0]![1]!.includes('UPDATED_AT'));
 });
 test('in a repository with no factory labels or config, Add item records work locally and a picked ticket gets one record', async (t) => {
     const board = await startBoard(t, {
@@ -196,6 +208,11 @@ test('repeated idle change checks reuse the in-process HTTP client and start no 
         calls.filter((args) => args[0] === 'api' && args[1] === '-i'),
         [],
         'conditional reads must not spawn gh api -i',
+    );
+    assert.deepEqual(
+        calls.filter((args) => args[0] === 'api' && args[1] === 'graphql'),
+        [],
+        'GraphQL reads must not spawn gh api graphql',
     );
     assert.deepEqual(
         calls.filter((args) => args[0] === 'auth' && args[1] === 'token'),

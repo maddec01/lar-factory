@@ -33,7 +33,9 @@ interface Rule {
 
 /** https://docs.github.com/en/graphql/reference/pulls#mergepullrequestinput
  * https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch */
-export function githubMerge(run: (args: string[]) => Promise<string> = gh): MergeProvider {
+export function githubMerge(run?: (args: string[]) => Promise<string>): MergeProvider {
+    const restRun = run ?? gh;
+
     return {
         async read(repo, number) {
             const [owner, name] = repo.split('/');
@@ -118,8 +120,10 @@ export function githubMerge(run: (args: string[]) => Promise<string> = gh): Merg
 
             // Read effective branch rules, including inherited organization rules and permitted methods.
             const pages: Rule[][] = JSON.parse(
-                await run([
+                await restRun([
                     'api',
+                    '--hostname',
+                    'github.com',
                     '--paginate',
                     '--slurp',
                     `repos/${repo}/rules/branches/${encodeURIComponent(pr.baseRefName)}?per_page=100`,
@@ -209,6 +213,7 @@ export function githubMerge(run: (args: string[]) => Promise<string> = gh): Merg
 
             if (!data?.repository?.pullRequest?.id) throw new Error('GitHub PR identity is unavailable.');
 
+            // Keep the write mutation on `gh` rather than routing mutations through the read HTTP client.
             await graphql(
                 `
                     mutation ($id: ID!, $head: GitObjectID!, $method: PullRequestMergeMethod!) {
@@ -220,7 +225,7 @@ export function githubMerge(run: (args: string[]) => Promise<string> = gh): Merg
                     }
                 `,
                 { id: data.repository.pullRequest.id, head: revision, method: method.toUpperCase() },
-                run,
+                restRun,
             );
         },
     };

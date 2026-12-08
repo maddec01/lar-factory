@@ -262,3 +262,185 @@ process.exit(1);
     expect(lookupCount).toBe(2);
     expect(seenTokens).toEqual(['Bearer alice-token', 'Bearer bob-token']);
 });
+
+test('GraphQL POST sends query and variables, reuses cached token, retries once on 401, rejects redirects, and enforces partial-data mode', async () => {
+    const requests: {
+        url: string;
+        method?: string;
+        headers: Record<string, string>;
+        body: unknown;
+        redirect?: string;
+    }[] = [];
+    const tokens = ['stale-gql-token', 'fresh-gql-token'];
+    let tokenReads = 0;
+    const client = createGitHubHttpClient({
+        env: {},
+        readGhToken: async () => `${tokens[tokenReads++]!}\n`,
+        fetch: async (input, init) => {
+            const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+            const headers = (init?.headers ?? {}) as Record<string, string>;
+            const body = JSON.parse(typeof init?.body === 'string' ? init.body : '{}');
+
+            requests.push({ url, method: init?.method, headers, body, redirect: init?.redirect });
+
+            if (headers.Authorization === 'Bearer stale-gql-token')
+                return new Response(JSON.stringify({ message: 'Bad credentials' }), { status: 401 });
+
+            return new Response(JSON.stringify({ data: { viewer: { login: 'octocat' } } }), { status: 200 });
+        },
+    });
+
+    const first = await client.graphql<{ data: { viewer: { login: string } } }>(
+        'query($n: Int!) { viewer { login } }',
+        {
+            n: 1,
+        },
+    );
+    const second = await client.graphql<{ data: { viewer: { login: string } } }>('query { viewer { login } }');
+
+    expect(first).toEqual({ data: { viewer: { login: 'octocat' } } });
+    expect(second).toEqual({ data: { viewer: { login: 'octocat' } } });
+    expect(tokenReads).toBe(2);
+    expect(requests).toHaveLength(3);
+    expect(requests[0]).toMatchObject({
+        url: 'https://api.github.com/graphql',
+        method: 'POST',
+        redirect: 'manual',
+        headers: {
+            Accept: 'application/vnd.github+json',
+            'Content-Type': 'application/json',
+            'X-GitHub-Api-Version': '2022-11-28',
+            Authorization: 'Bearer stale-gql-token',
+            'User-Agent': 'lar-factory',
+        },
+        body: { query: 'query($n: Int!) { viewer { login } }', variables: { n: 1 } },
+    });
+    expect(requests[1]!.headers.Authorization).toBe('Bearer fresh-gql-token');
+    expect(requests[2]!.headers.Authorization).toBe('Bearer fresh-gql-token');
+
+    // Redirects on POST are always rejected, even same-origin.
+    let redirectCalls = 0;
+    const redirected = createGitHubHttpClient({
+        env: { GH_TOKEN: 'valid-token' },
+        fetch: async () => {
+            redirectCalls++;
+
+            return new Response(null, { status: 307, headers: { location: '/graphql' } });
+        },
+    });
+
+    await expect(redirected.graphql('query { viewer { login } }')).rejects.toThrow(/redirects are not allowed/);
+    expect(redirectCalls).toBe(1);
+
+    // HTTP errors fail cleanly.
+    const serverError = createGitHubHttpClient({
+        env: { GH_TOKEN: 'valid-token' },
+        fetch: async () => new Response(JSON.stringify({ message: 'Bad Gateway' }), { status: 502 }),
+    });
+
+    await expect(serverError.graphql('query { viewer { login } }')).rejects.toThrow(/HTTP 502: Bad Gateway/);
+
+    // HTTP 200 GraphQL errors fail by default, and fail in partial-data mode when data is null.
+    let partialPayload: unknown = {
+        data: { pr0: { pullRequest: { number: 1 } }, pr1: null },
+        errors: [{ path: ['pr1'], message: 'Could not resolve to a PullRequest' }],
+    };
+    const withErrors = createGitHubHttpClient({
+        env: { GH_TOKEN: 'valid-token' },
+        fetch: async () => new Response(JSON.stringify(partialPayload), { status: 200 }),
+    });
+
+    await expect(withErrors.graphql('query { pr0: viewer { login } }')).rejects.toThrow(
+        /GitHub GraphQL error: Could not resolve to a PullRequest/,
+    );
+
+    partialPayload = { data: null, errors: [{ type: 'RATE_LIMITED', message: 'API rate limit exceeded' }] };
+    await expect(
+        withErrors.graphql('query { pr0: viewer { login } }', undefined, { allowPartialData: true }),
+    ).rejects.toThrow(/API rate limit exceeded/);
+});
+
+test('oversized streamed responses are canceled before parsing and stalled GraphQL requests abort on timeout', async () => {
+    let canceled = false;
+    let parseCalls = 0;
+    const chunk = new Uint8Array(64).fill(65);
+    const capped = createGitHubHttpClient({
+        env: { GH_TOKEN: 'valid-token' },
+        maxResponseBytes: 100,
+        parseJson: (text) => {
+            parseCalls++;
+
+            return JSON.parse(text);
+        },
+        fetch: async () =>
+            new Response(
+                new ReadableStream<Uint8Array>({
+                    pull(controller) {
+                        controller.enqueue(chunk);
+                    },
+                    cancel() {
+                        canceled = true;
+                    },
+                }),
+                { status: 200 },
+            ),
+    });
+
+    await expect(capped.graphql('query { viewer { login } }')).rejects.toThrow(/exceeded 100 bytes/);
+    expect(canceled).toBe(true);
+    expect(parseCalls).toBe(0);
+
+    canceled = false;
+    await expect(capped.getIfChanged('repos/a/b/issues')).rejects.toThrow(/exceeded 100 bytes/);
+    expect(canceled).toBe(true);
+    expect(parseCalls).toBe(0);
+
+    // Error responses that hit the 64 KiB cap exactly cancel immediately without waiting for another chunk.
+    let errorCanceled = false;
+    let errorPulled = false;
+    const exactCapChunk = new Uint8Array(64 * 1024).fill(65);
+    const errorCapped = createGitHubHttpClient({
+        env: { GH_TOKEN: 'valid-token' },
+        fetch: async () =>
+            new Response(
+                new ReadableStream<Uint8Array>({
+                    pull(controller) {
+                        if (!errorPulled) {
+                            errorPulled = true;
+                            controller.enqueue(exactCapChunk);
+                        }
+                    },
+                    cancel() {
+                        errorCanceled = true;
+                    },
+                }),
+                { status: 502 },
+            ),
+    });
+
+    await expect(errorCapped.graphql('query { viewer { login } }')).rejects.toThrow(/HTTP 502/);
+    expect(errorCanceled).toBe(true);
+
+    // GraphQL requests attach the configured AbortSignal.timeout signal without waiting on a native timer.
+    const fakeController = new AbortController();
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(fakeController.signal);
+
+    try {
+        let receivedSignal: AbortSignal | null | undefined;
+        const timedOut = createGitHubHttpClient({
+            env: { GH_TOKEN: 'valid-token' },
+            timeoutMs: 1234,
+            fetch: async (_input, init) => {
+                receivedSignal = init?.signal;
+
+                return new Response(JSON.stringify({ data: { ok: true } }), { status: 200 });
+            },
+        });
+
+        expect(await timedOut.graphql('query { ok }')).toEqual({ data: { ok: true } });
+        expect(timeoutSpy).toHaveBeenCalledWith(1234);
+        expect(receivedSignal).toBe(fakeController.signal);
+    } finally {
+        timeoutSpy.mockRestore();
+    }
+});

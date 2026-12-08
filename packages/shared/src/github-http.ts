@@ -37,6 +37,11 @@ export interface GitHubGraphqlOptions {
     allowPartialData?: boolean;
 }
 
+export interface GitHubMutationOptions {
+    /** Runs before retrying a mutation after HTTP 401 token refresh, e.g. to recheck a precondition. */
+    beforeRetry?: () => Promise<void>;
+}
+
 export interface GitHubHttpClient {
     /**
      * Reads JSON at a GitHub REST path pinned to `https://api.github.com`.
@@ -71,19 +76,19 @@ export interface GitHubHttpClient {
      * Reuses the memory-only token cache, retries once on HTTP 401, rejects 3xx redirects,
      * accepts HTTP 200, 201 and 204 responses, and returns `undefined` on 204 or empty bodies.
      */
-    post<T = unknown>(path: string, body?: unknown): Promise<T>;
+    post<T = unknown>(path: string, body?: unknown, options?: GitHubMutationOptions): Promise<T | undefined>;
     /**
      * Sends a REST PATCH request to a GitHub API path pinned to `https://api.github.com`.
      * Reuses the memory-only token cache, retries once on HTTP 401, rejects 3xx redirects,
      * accepts HTTP 200, 201 and 204 responses, and returns `undefined` on 204 or empty bodies.
      */
-    patch<T = unknown>(path: string, body?: unknown): Promise<T>;
+    patch<T = unknown>(path: string, body?: unknown, options?: GitHubMutationOptions): Promise<T | undefined>;
     /**
      * Sends a REST DELETE request to a GitHub API path pinned to `https://api.github.com`.
      * Reuses the memory-only token cache, retries once on HTTP 401, rejects 3xx redirects,
      * accepts HTTP 200, 201 and 204 responses, and returns `undefined` on 204 or empty bodies.
      */
-    delete<T = void>(path: string, body?: unknown): Promise<T>;
+    delete<T = undefined>(path: string, body?: unknown, options?: GitHubMutationOptions): Promise<T | undefined>;
     /** Clears any cached in-memory token, e.g. after local `gh` logout or account switch. */
     clearCache(): void;
 }
@@ -411,7 +416,10 @@ export function createGitHubHttpClient(options: GitHubHttpClientOptions = {}): G
         }
     };
 
-    const withAuthRetry = async <T extends { response: Response }>(send: (token: string) => Promise<T>): Promise<T> => {
+    const withAuthRetry = async <T extends { response: Response }>(
+        send: (token: string) => Promise<T>,
+        beforeRetry?: () => Promise<void>,
+    ): Promise<T> => {
         let token = await loadToken();
         let result = await send(token);
 
@@ -419,6 +427,8 @@ export function createGitHubHttpClient(options: GitHubHttpClientOptions = {}): G
             await result.response.body?.cancel().catch(() => {});
 
             if (cachedToken === token) clearCache();
+
+            if (beforeRetry) await beforeRetry();
 
             token = await loadToken();
             result = await send(token);
@@ -518,21 +528,29 @@ export function createGitHubHttpClient(options: GitHubHttpClientOptions = {}): G
         return { response };
     };
 
-    const mutate = async <T>(method: 'POST' | 'PATCH' | 'DELETE', path: string, body?: unknown): Promise<T> => {
+    const mutate = async <T>(
+        method: 'POST' | 'PATCH' | 'DELETE',
+        path: string,
+        body?: unknown,
+        options?: GitHubMutationOptions,
+    ): Promise<T | undefined> => {
         const url = githubApiUrl(path);
         const serializedBody = body === undefined ? undefined : JSON.stringify(body);
-        const { response } = await withAuthRetry((token) => requestMutation(method, url, path, serializedBody, token));
+        const { response } = await withAuthRetry(
+            (token) => requestMutation(method, url, path, serializedBody, token),
+            options?.beforeRetry,
+        );
 
         if (response.status === 204) {
             await response.body?.cancel().catch(() => {});
 
-            return undefined as T;
+            return undefined;
         }
 
         if (response.status === 200 || response.status === 201) {
             const { text } = await readTextWithLimit(response, maxResponseBytes, `GitHub API ${method} ${path}`);
 
-            if (!text.trim()) return undefined as T;
+            if (!text.trim()) return undefined;
 
             return parseJson(text) as T;
         }
@@ -640,14 +658,14 @@ export function createGitHubHttpClient(options: GitHubHttpClientOptions = {}): G
 
             return parsed as T;
         },
-        post<T = unknown>(path: string, body?: unknown): Promise<T> {
-            return mutate<T>('POST', path, body);
+        post<T = unknown>(path: string, body?: unknown, options?: GitHubMutationOptions): Promise<T | undefined> {
+            return mutate<T>('POST', path, body, options);
         },
-        patch<T = unknown>(path: string, body?: unknown): Promise<T> {
-            return mutate<T>('PATCH', path, body);
+        patch<T = unknown>(path: string, body?: unknown, options?: GitHubMutationOptions): Promise<T | undefined> {
+            return mutate<T>('PATCH', path, body, options);
         },
-        delete<T = void>(path: string, body?: unknown): Promise<T> {
-            return mutate<T>('DELETE', path, body);
+        delete<T = undefined>(path: string, body?: unknown, options?: GitHubMutationOptions): Promise<T | undefined> {
+            return mutate<T>('DELETE', path, body, options);
         },
     };
 }

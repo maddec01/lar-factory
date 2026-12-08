@@ -98,3 +98,39 @@ test('editPrBody patches the PR body via GitHubHttpClient pinned to api.github.c
         },
     ]);
 });
+
+test('deleteRemoteBranch rechecks the branch SHA before retrying DELETE after a 401 token refresh', async () => {
+    const tokens = ['stale-token', 'fresh-token'];
+    let tokenReads = 0;
+    let headSha = 'abc123';
+    const calls: { method?: string; auth?: string }[] = [];
+    const client = createGitHubHttpClient({
+        env: {},
+        readGhToken: async () => `${tokens[tokenReads++]!}\n`,
+        fetch: async (_input, init) => {
+            const auth = ((init?.headers ?? {}) as Record<string, string>).Authorization;
+
+            calls.push({ method: init?.method, auth });
+
+            if (init?.method === 'DELETE' && auth === 'Bearer stale-token') {
+                headSha = 'moved-sha';
+
+                return new Response(JSON.stringify({ message: 'Bad credentials' }), { status: 401 });
+            }
+
+            if (init?.method === 'GET')
+                return new Response(JSON.stringify({ object: { sha: headSha } }), { status: 200 });
+
+            return new Response(null, { status: 204 });
+        },
+    });
+
+    await expect(deleteRemoteBranch('owner/repo', 'feat/a#b', 'abc123', undefined, client)).rejects.toThrow(
+        'branch changed',
+    );
+    expect(calls).toEqual([
+        { method: 'GET', auth: 'Bearer stale-token' },
+        { method: 'DELETE', auth: 'Bearer stale-token' },
+        { method: 'GET', auth: 'Bearer fresh-token' },
+    ]);
+});

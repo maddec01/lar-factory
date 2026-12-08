@@ -115,14 +115,20 @@ export function structureProvider(options?: {
     const graphqlClient: Pick<GitHubHttpClient, 'graphql'> = options?.httpClient?.graphql
         ? { graphql: options.httpClient.graphql.bind(options.httpClient) }
         : defaultClient;
-    const github = (path: string, method: 'POST' | 'PATCH', body?: unknown): Promise<Record<string, unknown>> =>
-        method === 'POST'
-            ? options?.httpClient?.post
-                ? options.httpClient.post<Record<string, unknown>>(path, body)
-                : defaultClient.post<Record<string, unknown>>(path, body)
-            : options?.httpClient?.patch
-              ? options.httpClient.patch<Record<string, unknown>>(path, body)
-              : defaultClient.patch<Record<string, unknown>>(path, body);
+    const github = async (path: string, method: 'POST' | 'PATCH', body?: unknown): Promise<Record<string, unknown>> => {
+        const raw =
+            method === 'POST'
+                ? options?.httpClient?.post
+                    ? await options.httpClient.post<Record<string, unknown>>(path, body)
+                    : await defaultClient.post<Record<string, unknown>>(path, body)
+                : options?.httpClient?.patch
+                  ? await options.httpClient.patch<Record<string, unknown>>(path, body)
+                  : await defaultClient.patch<Record<string, unknown>>(path, body);
+
+        if (!raw || typeof raw !== 'object') throw new Error('GitHub returned an unreadable response.');
+
+        return raw;
+    };
     const pageCache = githubCommentPages;
     const commentPage = async (path: string): Promise<{ body: string }[]> => {
         const cacheKey = `${process.env.GH_PATH ?? 'gh'}:${path}`;
@@ -206,7 +212,7 @@ export function structureProvider(options?: {
             try {
                 await restGet<Record<string, unknown>>(`repos/${repository}/labels/${STRUCTURE_LABEL}`);
             } catch (error) {
-                if (!/404/.test(fail(error))) throw error;
+                if (!/\bHTTP 404\b/.test(fail(error))) throw error;
 
                 try {
                     await github(`repos/${repository}/labels`, 'POST', {
@@ -215,7 +221,7 @@ export function structureProvider(options?: {
                         description: 'Concept and cross-repository relationships',
                     });
                 } catch (createError) {
-                    if (!/422/.test(fail(createError))) throw createError;
+                    if (!/\bHTTP 422\b/.test(fail(createError))) throw createError;
                 }
             }
 

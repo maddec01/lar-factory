@@ -22,6 +22,7 @@ import {
     type GitHubGraphqlOptions,
     type GitHubGraphqlVariables,
     type GitHubHttpClient,
+    type GitHubMutationOptions,
     type GitHubPagesOptions,
     type Tagged,
 } from '@lar-factory/work-records/github-http';
@@ -448,12 +449,12 @@ function withCooldown(client: DefaultGitHubHttpClient, cooldown: Cooldown = ghCo
             runWithCooldown(cooldown, () => client.getPages<T>(path, options)),
         ...withGetIfChangedCooldown(client, cooldown),
         ...withGraphqlCooldown(client, cooldown),
-        post: <T = unknown>(path: string, body?: unknown) =>
-            runWithCooldown(cooldown, () => client.post<T>(path, body)),
-        patch: <T = unknown>(path: string, body?: unknown) =>
-            runWithCooldown(cooldown, () => client.patch<T>(path, body)),
-        delete: <T = void>(path: string, body?: unknown) =>
-            runWithCooldown(cooldown, () => client.delete<T>(path, body)),
+        post: <T = unknown>(path: string, body?: unknown, options?: GitHubMutationOptions) =>
+            runWithCooldown(cooldown, () => client.post<T>(path, body, options)),
+        patch: <T = unknown>(path: string, body?: unknown, options?: GitHubMutationOptions) =>
+            runWithCooldown(cooldown, () => client.patch<T>(path, body, options)),
+        delete: <T = undefined>(path: string, body?: unknown, options?: GitHubMutationOptions) =>
+            runWithCooldown(cooldown, () => client.delete<T>(path, body, options)),
     };
 }
 
@@ -981,19 +982,10 @@ export async function readPrBody(
 export async function editPrBody(
     url: string,
     body: string,
-    run?: (args: string[]) => Promise<string>,
+    _run?: (args: string[]) => Promise<string>,
     client?: Pick<GitHubHttpClient, 'patch'>,
 ): Promise<void> {
-    const path = pullPath(url);
-
-    if (run && !client) {
-        // -f sends the body as a string as is; -F would read a body starting with @ as a file.
-        await run(['api', '--hostname', 'github.com', '--method', 'PATCH', path, '-f', `body=${body}`]);
-
-        return;
-    }
-
-    await (client ?? boardGitHubHttpClient).patch(path, { body });
+    await (client ?? boardGitHubHttpClient).patch(pullPath(url), { body });
 }
 
 /** The repository's default branch and the commit at its head. */
@@ -1273,28 +1265,21 @@ export async function deleteRemoteBranch(
     repo: string,
     branch: string,
     expectedHead?: string,
-    run?: (args: string[]) => Promise<string>,
+    _run?: (args: string[]) => Promise<string>,
     client?: Pick<GitHubHttpClient, 'get' | 'delete'>,
 ): Promise<void> {
     const ref = `repos/${repo}/git/refs/heads/${encodeURIComponent(branch)}`;
     const http = client ?? boardGitHubHttpClient;
+    const verifyHead = async () => {
+        if (expectedHead === undefined) return;
 
-    if (expectedHead !== undefined) {
-        const current =
-            run && !client
-                ? (await run(['api', '--hostname', 'github.com', ref, '--jq', '.object.sha'])).trim()
-                : ((await http.get<{ object?: { sha?: string } }>(ref)).object?.sha ?? '').trim();
+        const current = ((await http.get<{ object?: { sha?: string } }>(ref)).object?.sha ?? '').trim();
 
         if (current !== expectedHead) throw new Error('GitHub branch changed. Inspect and confirm again.');
-    }
+    };
 
     // GitHub's delete-ref API has no expected-object-ID precondition. Recheck through
-    // the same authenticated provider immediately before deletion; Azure uses a CAS.
-    if (run && !client) {
-        await run(['api', '--hostname', 'github.com', '--method', 'DELETE', ref]);
-
-        return;
-    }
-
-    await http.delete(ref);
+    // the same authenticated provider immediately before deletion (and before any 401 retry); Azure uses a CAS.
+    await verifyHead();
+    await http.delete(ref, undefined, expectedHead !== undefined ? { beforeRetry: verifyHead } : undefined);
 }

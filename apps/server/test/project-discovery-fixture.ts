@@ -294,6 +294,22 @@ globalThis.fetch = async (input, init) => {
             return method === 'DELETE' ? new Response(null, { status: 204 }) : jsonResponse([]);
         }
 
+        const issuesPostMatch = /^\/repos\/([^/]+\/[^/]+)\/issues$/.exec(pathname);
+
+        if (issuesPostMatch && method === 'POST') {
+            const repo = issuesPostMatch[1]!;
+
+            return jsonResponse(
+                {
+                    number: 900001,
+                    node_id: 'I_900001',
+                    html_url: `https://github.com/${repo}/issues/900001`,
+                    updated_at: '2026-10-21T10:00:00Z',
+                },
+                201,
+            );
+        }
+
         const issuePatchMatch = /^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)$/.exec(pathname);
 
         if (issuePatchMatch && method === 'PATCH') {

@@ -144,21 +144,33 @@ process.exit(1);
     await source.changes!(0);
     await graphql('query { ok }', {}, undefined, { cooldown: gqlCooldown });
     await graphql('query { ok }', {}, undefined, { cooldown: gqlCooldown });
+    await boardGitHubHttpClient.patch('repos/acme/ios/pulls/1', { body: 'alice' });
     assert.equal(seenIfNoneMatch[1], 'W/"alice"');
 
-    // Logout clears cached ETag so the next change check sends no stale If-None-Match.
+    // Logout clears cached ETag and token so the next change check sends no stale If-None-Match and writes fail instead of reusing alice's token.
     writeFileSync(stateFile, 'logged-out');
     assert.equal((await probeGh()).check.result, 'logged-out');
     await source.changes!(0);
     assert.equal(seenIfNoneMatch[2], undefined, 'logout drops stale ETag');
+    await assert.rejects(
+        boardGitHubHttpClient.patch('repos/acme/ios/pulls/1', { body: 'should-fail' }),
+        /gh auth token failed/,
+    );
 
-    // Account switch also invalidates cached ETag and GraphQL token, even when another host makes `gh auth status` exit non-zero.
+    // Account switch also invalidates cached ETag, GraphQL token, and write token, even when another host makes `gh auth status` exit non-zero.
     writeFileSync(stateFile, 'bob');
     assert.equal((await probeGh()).check.result, 'ok');
     await source.changes!(0);
     await graphql('query { ok }', {}, undefined, { cooldown: gqlCooldown });
+    await boardGitHubHttpClient.patch('repos/acme/ios/pulls/1', { body: 'bob' });
     assert.equal(seenIfNoneMatch[3], undefined, 'account switch drops stale ETag');
-    assert.deepEqual(seenGraphqlAuth, ['Bearer token-alice', 'Bearer token-alice', 'Bearer token-bob']);
+    assert.deepEqual(seenGraphqlAuth, [
+        'Bearer token-alice',
+        'Bearer token-alice',
+        'Bearer token-alice',
+        'Bearer token-bob',
+        'Bearer token-bob',
+    ]);
 
     // Explicit invalidation helper clears client cache cleanly.
     invalidateGitHubAuthCache();

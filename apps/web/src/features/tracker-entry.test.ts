@@ -40,8 +40,25 @@ const SCREENS: [string, GuardOptions?][] = [
     ['repositories/VocabularyEditor.tsx'],
     ['repositories/IssueDefaults.tsx'],
     // Azure DevOps uses a Team field instead of "Work to read".
-    ['repositories/ProjectSettings.ts', { asksAzure: true }],
-    ['repositories/ProjectPage.tsx', { asksAzure: true }],
+    [
+        'repositories/ProjectSettings.ts',
+        {
+            excluded: [
+                /import \{ onAzure, trackerCapabilities \}/g,
+                /setting\.id === 'itemSource' && onAzure\(repo\)/g,
+            ],
+        },
+    ],
+    [
+        'repositories/ProjectPage.tsx',
+        {
+            excluded: [
+                /import \{ onAzure, trackerCapabilities,/g,
+                /label=\{onAzure\(repo\) \? 'Team' : 'Work to read'\}/g,
+                /\{onAzure\(repo\) \? \(\s*<>\s*\{text\('team', 'Team'\)\}/g,
+            ],
+        },
+    ],
     ['onboarding/WizardChoices.ts'],
     ['onboarding/Steps.tsx'],
     [
@@ -57,8 +74,11 @@ const SCREENS: [string, GuardOptions?][] = [
         'onboarding/WorkStep.tsx',
         {
             // Azure team picker and empty-teams notice are tracker-specific setup.
-            asksAzure: true,
-            excluded: [/'No teams found\. Add a team in Azure DevOps, then recheck access\.'/g],
+            excluded: [
+                /import \{ onAzure, trackerCapabilities,/g,
+                /const azure = onAzure\(detection\.repo\);/g,
+                /'No teams found\. Add a team in Azure DevOps, then recheck access\.'/g,
+            ],
         },
     ],
 ];
@@ -114,10 +134,11 @@ test('operation names, project settings and onboarding source options use each t
     expect(
         sourceOptions({
             repo: AZURE,
-            itemSources: { found: [{ kind: 'issues' }, { kind: 'azure-board', team: 'Platform' }] },
+            itemSources: { found: [{ kind: 'azure-board', team: 'Platform' }] },
         } as SetupDetection),
-    ).toMatchObject([
-        { title: 'Azure DevOps work items', cost: 'Open work items appear on the List.' },
-        { title: 'Platform', cost: 'Backlog and current sprint, with each item once.' },
-    ]);
+    ).toMatchObject([{ title: 'Platform', cost: 'Backlog and current sprint, with each item once.' }]);
+    // Synthetic issues source confirms non-GitHub trackers read their name and plural ticket word from trackerCapabilities.
+    expect(
+        sourceOptions({ repo: AZURE, itemSources: { found: [{ kind: 'issues' }] } } as SetupDetection),
+    ).toMatchObject([{ title: 'Azure DevOps work items', cost: 'Open work items appear on the List.' }]);
 });

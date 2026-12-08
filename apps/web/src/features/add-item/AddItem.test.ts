@@ -261,7 +261,7 @@ test('without create access the checkbox is off and disabled with the reason, in
 
     expect(text(reason)).toContain('publish-ticket');
     expect(submit().parentElement!.contains(reason)).toBe(true);
-    expect(text($('aside[aria-label="Details"]'))).not.toContain('Tick Create GitHub issue');
+    expect(text($('aside[aria-label="Details"]'))).not.toContain('Tick Create');
     await fillDraft();
     respond({ error: 'Denied' }, 403);
     await settle(() => submit().click());

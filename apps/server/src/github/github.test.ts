@@ -8,7 +8,14 @@ import { afterEach, test, vi } from 'vite-plus/test';
 
 import { createCooldown } from '../tools/cooldown.ts';
 import { lookUpTools, probeGh } from '../tools/tools.ts';
-import { getIfChanged, ghCooldown, invalidateGitHubAuthCache, repositoryAccess } from './github.ts';
+import {
+    getIfChanged,
+    ghCooldown,
+    graphql,
+    invalidateGitHubAuthCache,
+    readPrProgressBatch,
+    repositoryAccess,
+} from './github.ts';
 import { repoIssues } from './repo-issues.ts';
 
 const dirs: string[] = [];
@@ -86,13 +93,32 @@ if (args[0] === 'auth' && args[1] === 'status') {
     process.stdout.write('github.com\\n  Logged in to github.com account ' + state + '\\n');
     process.exit(0);
 }
+if (args[0] === 'auth' && args[1] === 'token') {
+    if (state === 'logged-out') {
+        process.stderr.write('no oauth token found for github.com\\n');
+        process.exit(1);
+    }
+    process.stdout.write('token-' + state + '\\n');
+    process.exit(0);
+}
 process.exit(1);
 `,
         { mode: 0o755 },
     );
     await lookUpTools({ ...process.env, GH_PATH: fakeGh }, false);
+    vi.stubEnv('GH_PATH', fakeGh);
+    vi.stubEnv('GH_TOKEN', '');
+    vi.stubEnv('GITHUB_TOKEN', '');
 
     const seenIfNoneMatch: (string | undefined)[] = [];
+    const seenGraphqlAuth: string[] = [];
+
+    vi.stubGlobal('fetch', async (_input: string | URL | Request, init?: RequestInit) => {
+        seenGraphqlAuth.push(((init?.headers ?? {}) as Record<string, string>).Authorization!);
+
+        return new Response(JSON.stringify({ data: { ok: true } }), { status: 200 });
+    });
+
     const client = createGitHubHttpClient({
         env: { GH_TOKEN: 'test-token' },
         fetch: async (_input, init) => {
@@ -102,10 +128,13 @@ process.exit(1);
         },
     });
     const source = repoIssues('acme/ios', undefined, client);
+    const gqlCooldown = createCooldown('gh');
 
     await probeGh();
     await source.changes!(0);
     await source.changes!(0);
+    await graphql('query { ok }', {}, undefined, { cooldown: gqlCooldown });
+    await graphql('query { ok }', {}, undefined, { cooldown: gqlCooldown });
     assert.equal(seenIfNoneMatch[1], 'W/"alice"');
 
     // Logout clears cached ETag so the next change check sends no stale If-None-Match.
@@ -114,11 +143,13 @@ process.exit(1);
     await source.changes!(0);
     assert.equal(seenIfNoneMatch[2], undefined, 'logout drops stale ETag');
 
-    // Account switch also invalidates cached ETag, even when another host makes `gh auth status` exit non-zero.
+    // Account switch also invalidates cached ETag and GraphQL token, even when another host makes `gh auth status` exit non-zero.
     writeFileSync(stateFile, 'bob');
     assert.equal((await probeGh()).check.result, 'ok');
     await source.changes!(0);
+    await graphql('query { ok }', {}, undefined, { cooldown: gqlCooldown });
     assert.equal(seenIfNoneMatch[3], undefined, 'account switch drops stale ETag');
+    assert.deepEqual(seenGraphqlAuth, ['Bearer token-alice', 'Bearer token-alice', 'Bearer token-bob']);
 
     // Explicit invalidation helper clears client cache cleanly.
     invalidateGitHubAuthCache();
@@ -185,4 +216,93 @@ test('repository role alone never proves token write access', async () => {
             ],
         ]);
     }
+});
+
+test('GraphQL reads report HTTP 403/429 and GraphQL rate-limit errors to cooldown, and partial-data batches keep valid aliases', async () => {
+    // Both HTTP 403 with x-ratelimit-remaining: 0 and HTTP 429 with retry-after start cooldown.
+    for (const [status, headers, body, pattern] of [
+        [403, { 'x-ratelimit-remaining': '0' }, { message: 'Forbidden' }, /HTTP 403.*rate limit/i],
+        [429, { 'retry-after': '60' }, { message: 'Too Many Requests' }, /HTTP 429/i],
+    ] as const) {
+        let fetchCalls = 0;
+        const rateLimited = createGitHubHttpClient({
+            env: { GH_TOKEN: 'test-token' },
+            fetch: async () => {
+                fetchCalls++;
+
+                return new Response(JSON.stringify(body), { status, headers });
+            },
+        });
+        const cooldown = createCooldown('gh', async () => Date.now() + 60_000);
+
+        await assert.rejects(
+            graphql('query { viewer { login } }', {}, undefined, { client: rateLimited, cooldown }),
+            pattern,
+        );
+        assert.ok(cooldown.until() > Date.now(), `HTTP ${status} starts cooldown`);
+        await assert.rejects(
+            graphql('query { viewer { login } }', {}, undefined, { client: rateLimited, cooldown }),
+            /gh is rate limited/,
+        );
+        assert.equal(fetchCalls, 1);
+    }
+
+    // HTTP 200 GraphQL RATE_LIMITED error starts cooldown even with neutral error text.
+    const rateLimitedGql = createGitHubHttpClient({
+        env: { GH_TOKEN: 'test-token' },
+        fetch: async () =>
+            new Response(
+                JSON.stringify({
+                    data: null,
+                    errors: [{ type: 'RATE_LIMITED', message: 'Quota exhausted for now' }],
+                }),
+                { status: 200 },
+            ),
+    });
+    const cooldownGql = createCooldown('gh', async () => Date.now() + 60_000);
+
+    await assert.rejects(
+        graphql('query { viewer { login } }', {}, undefined, { client: rateLimitedGql, cooldown: cooldownGql }),
+        /rate limit exceeded/i,
+    );
+    assert.ok(cooldownGql.until() > Date.now());
+
+    // Partial-data PR progress batch keeps valid aliases, rejects errored ones, and feeds rate-limit errors into cooldown.
+    const partialClient = createGitHubHttpClient({
+        env: { GH_TOKEN: 'test-token' },
+        fetch: async () =>
+            new Response(
+                JSON.stringify({
+                    data: {
+                        pr0: {
+                            pullRequest: {
+                                number: 1,
+                                url: 'https://github.com/acme/api/pull/1',
+                                state: 'OPEN',
+                                isDraft: false,
+                                mergeStateStatus: 'CLEAN',
+                                headRefOid: 'a'.repeat(40),
+                                statusCheckRollup: null,
+                            },
+                        },
+                        pr1: null,
+                    },
+                    errors: [{ path: ['pr1'], type: 'RATE_LIMITED', message: 'API rate limit exceeded' }],
+                }),
+                { status: 200 },
+            ),
+    });
+    const partialCooldown = createCooldown('gh', async () => Date.now() + 60_000);
+    const batch = await readPrProgressBatch(
+        [
+            { repo: 'acme/api', number: 1 },
+            { repo: 'acme/api', number: 2 },
+        ],
+        undefined,
+        { client: partialClient, cooldown: partialCooldown },
+    );
+
+    assert.equal(batch.get('acme/api#1')?.status, 'fulfilled');
+    assert.equal(batch.get('acme/api#2')?.status, 'rejected');
+    assert.ok(partialCooldown.until() > Date.now(), 'partial-data rate-limit error updates cooldown');
 });

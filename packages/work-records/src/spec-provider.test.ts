@@ -9,6 +9,7 @@ const dirs: string[] = [];
 
 afterEach(() => {
     vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
     for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -33,9 +34,13 @@ const path=${JSON.stringify(state)};const state=JSON.parse(readFileSync(path,'ut
 appendFileSync(${JSON.stringify(calls)},JSON.stringify(args)+'\\n');
 let result;
 if(${JSON.stringify(command)}==='gh'){
+  if(args[0]==='auth' && args[1]==='token'){
+    if(args[2]!=='--hostname'||args[3]!=='github.com'){process.stderr.write('expected --hostname github.com');process.exit(1);}
+    process.stdout.write('spec-test-token\\n');process.exit(0);
+  }
+  const apiPath=args.find(arg=>arg.startsWith('repos/')) ?? '';
   const body=args.includes('--input') ? JSON.parse(readFileSync(0,'utf8')) : null;
-  if(args[1]==='graphql')result={data:{repository:{issue:{body:state.historyBody ?? state.body,title:state.historyTitle ?? state.title,editor:{login:state.editor},timelineItems:{nodes:[{actor:{login:state.titleEditor}}]}}}}};
-  else if(args[1].includes('/collaborators/'))result={permission:state.permission};
+  if(apiPath.includes('/collaborators/'))result={permission:state.permission};
   else if(args.includes('PATCH')){state.body=body.body;state.updated_at='2';result=state;}
   else result=state;
 }else{
@@ -52,13 +57,50 @@ writeFileSync(path,JSON.stringify(state));process.stdout.write(JSON.stringify(re
     chmodSync(file, 0o755);
     vi.stubEnv(command === 'gh' ? 'GH_PATH' : 'AZ_PATH', file);
 
+    if (command === 'gh') {
+        vi.stubEnv('GH_TOKEN', '');
+        vi.stubEnv('GITHUB_TOKEN', '');
+        vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+            const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+
+            if (url === 'https://api.github.com/graphql' && (init?.method ?? 'GET').toUpperCase() === 'POST') {
+                const current = JSON.parse(readFileSync(state, 'utf8'));
+
+                return new Response(
+                    JSON.stringify({
+                        data: {
+                            repository: {
+                                issue: {
+                                    body: current.historyBody ?? current.body,
+                                    title: current.historyTitle ?? current.title,
+                                    editor: { login: current.editor },
+                                    timelineItems: { nodes: [{ actor: { login: current.titleEditor } }] },
+                                },
+                            },
+                        },
+                    }),
+                    { status: 200, headers: { 'content-type': 'application/json' } },
+                );
+            }
+
+            throw new Error(`Unexpected fetch ${url}`);
+        });
+    }
+
     return {
         read: () => JSON.parse(readFileSync(state, 'utf8')),
         change: (value: object) => writeFileSync(state, JSON.stringify(value)),
+        calls: () =>
+            readFileSync(calls, 'utf8')
+                .split('\n')
+                .filter(Boolean)
+                .map((line) => JSON.parse(line) as string[]),
     };
 }
 
 test('GitHub reads body and title editor permissions, and a Spec write patches the issue body itself', async () => {
+    vi.stubEnv('GH_HOST', 'ghe.example.com');
+
     const f = fake('gh', {
         number: 7,
         body: 'Authored.',
@@ -79,6 +121,13 @@ test('GitHub reads body and title editor permissions, and a Spec write patches t
         editorWrite: false,
         titleEditorWrite: false,
     });
+
+    const apiCalls = f.calls().filter((args) => args[0] === 'api');
+    const readSpecApiCalls = apiCalls.filter((args) => !args.includes('PATCH'));
+
+    expect(readSpecApiCalls.length).toBeGreaterThan(0);
+    expect(readSpecApiCalls.every((args) => args[1] === '--hostname' && args[2] === 'github.com')).toBe(true);
+    expect(apiCalls.filter((args) => args.includes('graphql'))).toEqual([]);
 });
 
 test('GitHub rereads just before PATCH and refuses a concurrent title or body change', async () => {

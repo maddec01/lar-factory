@@ -1,1 +1,1 @@
-export { readGithubPrLoop, type PrLoopRead, type PrEvent } from './github-pr-review.ts';
+export { readGithubPrLoop, type PrLoopRead, type PrEvent, type ReadGithubPrLoopOptions } from './github-pr-review.ts';

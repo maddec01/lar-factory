@@ -110,7 +110,7 @@ test('an answered T3 question leaves the desk while the tracker read is still he
 
     t.onTestFinished(() => writeFileSync(release, 'release'));
     await board.update({ ...options, readHold: release });
-    await board.untilCalled((args) => args[0] === 'read-held');
+    await board.untilHttpCalled((entry) => entry[0] === 'read-held');
     writeFileSync(db + '.requests.json', '[]');
 
     const answered = await until(board, (data) => {

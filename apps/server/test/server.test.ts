@@ -119,10 +119,10 @@ test('a record shared with an unread thread of another item shows provisionally,
     assert.equal(item(inflated, 13)?.usageState, 'loading');
     assert.equal(item(inflated, 13)?.stats, undefined, 'a family with a thread never read shows no figures');
 
-    const reads = (args: string[]) => args[0] === 'api' && args[1] === 'graphql';
+    const reads = (entry: string[]) => entry[0] === 'http-graphql';
 
     // Two more reads give the board its chance to write a block.
-    await board.untilCalled(reads, (await board.calls()).filter(reads).length + 2);
+    await board.untilHttpCalled(reads, (await board.httpCalls()).filter(reads).length + 2);
 
     const edits = async () => (await board.calls()).filter((args) => args[2] === 'PATCH');
 

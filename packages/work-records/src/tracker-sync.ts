@@ -23,7 +23,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 
-import { defaultGitHubHttpClient, type GitHubHttpClient } from './github-http.ts';
+import { getDefaultGitHubHttpClient, setDefaultGitHubHttpClient, type GitHubHttpClient } from './github-http.ts';
 import { type TrackerSnapshot } from './tracker-cache.ts';
 import { validateTrackerSnapshot } from './tracker-snapshot.ts';
 import type { WorkRecords } from './work-records.ts';
@@ -90,12 +90,8 @@ const repoFromUrl = (url: string, setups: readonly RepositorySetup[], hint?: str
 
 const githubCommentPages = new Map<string, { etag?: string; comments: { body: string }[] }>();
 let commentCacheGeneration = 0;
-let defaultStructureHttpClient: Pick<GitHubHttpClient, 'getIfChanged'> = defaultGitHubHttpClient;
 
-/** Configures the shared GitHub HTTP client used by default `structureProvider()` calls in the host process. */
-export function setDefaultGitHubHttpClient(client: Pick<GitHubHttpClient, 'getIfChanged'>): void {
-    defaultStructureHttpClient = client;
-}
+export { setDefaultGitHubHttpClient };
 
 /** Clears cached GitHub comment-page ETags and bodies, e.g. after local `gh` auth changes. */
 export function clearGithubCommentCache(): void {
@@ -105,14 +101,25 @@ export function clearGithubCommentCache(): void {
 
 /** Local CLI login transport, with Azure safety enforced in providerCommand before execution. */
 export function structureProvider(options?: {
-    httpClient?: Pick<GitHubHttpClient, 'getIfChanged'>;
+    httpClient?: Pick<GitHubHttpClient, 'getIfChanged'> & Partial<Pick<GitHubHttpClient, 'graphql'>>;
 }): StructureProvider {
-    const httpClient = options?.httpClient ?? defaultStructureHttpClient;
-    const github = async (path: string, method = 'GET', body?: unknown) =>
+    const defaultClient = getDefaultGitHubHttpClient();
+    const httpClient = options?.httpClient ?? defaultClient;
+    const graphqlClient: Pick<GitHubHttpClient, 'graphql'> = options?.httpClient?.graphql
+        ? { graphql: options.httpClient.graphql.bind(options.httpClient) }
+        : defaultClient;
+    const github = async (path: string, method = 'GET', body?: unknown, pinGithubHost = false) =>
         JSON.parse(
             await providerCommand(
                 'gh',
-                ['api', path, '--method', method, ...(body === undefined ? [] : ['--input', '-'])],
+                [
+                    'api',
+                    ...(pinGithubHost ? ['--hostname', 'github.com'] : []),
+                    path,
+                    '--method',
+                    method,
+                    ...(body === undefined ? [] : ['--input', '-']),
+                ],
                 body === undefined ? undefined : JSON.stringify(body),
             ),
         ) as Record<string, unknown>;
@@ -349,7 +356,8 @@ export function structureProvider(options?: {
         }
 
         // Read the issue's own body, never the structure metadata projected from comments.
-        const raw = await github(`repos/${repository}/issues/${number}`);
+        // Pin github.com so the issue read, GraphQL edit-history read, and collaborator permissions stay on one host.
+        const raw = await github(`repos/${repository}/issues/${number}`, 'GET', undefined, true);
         const ticket: StructureTicket = {
             ...asTicket(repository, raw),
             issue: { state: String(raw.state), assignees: (raw.assignees as { login: string }[] | undefined) ?? [] },
@@ -359,12 +367,8 @@ export function structureProvider(options?: {
 
         try {
             const [owner, name] = repository.split('/');
-            const result = await github('graphql', 'POST', {
-                query: `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){body title editor{login} timelineItems(last:1,itemTypes:[RENAMED_TITLE_EVENT]){nodes{... on RenamedTitleEvent{actor{login}}}}}}}`,
-                variables: { owner, name, number },
-            });
-            const issue = (
-                result.data as {
+            const result = await graphqlClient.graphql<{
+                data?: {
                     repository?: {
                         issue?: {
                             body: string;
@@ -373,13 +377,20 @@ export function structureProvider(options?: {
                             timelineItems: { nodes: { actor?: { login: string } }[] };
                         };
                     };
-                }
-            )?.repository?.issue;
+                };
+            }>(
+                `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){body title editor{login} timelineItems(last:1,itemTypes:[RENAMED_TITLE_EVENT]){nodes{... on RenamedTitleEvent{actor{login}}}}}}}`,
+                { owner: owner!, name: name!, number },
+            );
+            const issue = result.data?.repository?.issue;
             const permissions = new Map<string, Promise<boolean | undefined>>();
             const readPermission = async (login: string) => {
                 try {
                     const raw = await github(
                         `repos/${repository}/collaborators/${encodeURIComponent(login)}/permission`,
+                        'GET',
+                        undefined,
+                        true,
                     );
 
                     return ['admin', 'maintain', 'write'].includes(String(raw.permission));
@@ -497,6 +508,8 @@ export function structureProvider(options?: {
                 const pages = JSON.parse(
                     await providerCommand('gh', [
                         'api',
+                        '--hostname',
+                        'github.com',
                         `repos/${repository}/issues?state=all&per_page=100`,
                         '--paginate',
                         '--slurp',

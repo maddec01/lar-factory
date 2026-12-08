@@ -49,8 +49,9 @@ test("refreshes keep the record's Queued though GitHub's labels still say List",
     assert.equal((await queue(board, id)).status, 200);
 
     const reads = async () =>
-        (await board.calls()).filter((args) => args[1] === 'graphql' && args.some((a) => a.includes('states: [OPEN]')))
-            .length;
+        (await board.httpCalls()).filter(
+            (entry) => entry[0] === 'http-graphql' && !!entry[1]?.includes('states: [OPEN]'),
+        ).length;
     const target = (await reads()) + 4;
 
     while ((await reads()) < target) await new Promise((r) => setTimeout(r, 20));

@@ -13,9 +13,16 @@ import {
     rawDossiers,
     refKey,
 } from '@lar-factory/shared';
-// Reads repository issues and linked PRs through the local `gh` CLI (`gh api graphql`).
+// Reads repository issues and linked PRs through the in-process GitHub HTTP client.
 import type { Item, LinkedPr, PickedTicket, RawItem, RawLinkedPr, Searched, TicketMatch } from '@lar-factory/shared';
-import { createGitHubHttpClient, type GitHubHttpClient, type Tagged } from '@lar-factory/work-records/github-http';
+import {
+    createGitHubHttpClient,
+    graphqlRateLimitDetail,
+    type GitHubGraphqlOptions,
+    type GitHubGraphqlVariables,
+    type GitHubHttpClient,
+    type Tagged,
+} from '@lar-factory/work-records/github-http';
 import {
     clearGithubCommentCache,
     setDefaultGitHubHttpClient,
@@ -55,7 +62,11 @@ const CHECKS = `statusCheckRollup {
 /** Revision-bound rollups for delivery PRs, at most 25 aliases per GraphQL request. */
 export async function readPrProgressBatch(
     refs: readonly { repo: string; number: number }[],
-    run: (args: string[]) => Promise<string> = (args) => gh(args, undefined, true, true),
+    run?: (args: string[]) => Promise<string>,
+    options?: {
+        client?: Pick<GitHubHttpClient, 'graphql'>;
+        cooldown?: Cooldown;
+    },
 ): Promise<Map<string, PromiseSettledResult<LinkedPr>>> {
     const results = new Map<string, PromiseSettledResult<LinkedPr>>();
 
@@ -82,7 +93,10 @@ export async function readPrProgressBatch(
                 const result = await graphql<{
                     data?: Record<string, { pullRequest: RawLinkedPr | null } | null>;
                     errors?: { path?: (string | number)[]; message: string }[];
-                }>(`query(${parameters.join(', ')}) { ${fields.join(' ')} }`, vars, run);
+                }>(`query(${parameters.join(', ')}) { ${fields.join(' ')} }`, vars, run, {
+                    ...options,
+                    allowPartialData: true,
+                });
 
                 chunk.forEach(({ repo, number }, i) => {
                     const key = `${repo}#${number}`.toLowerCase();
@@ -267,7 +281,7 @@ export async function ghQuotaLow(): Promise<boolean> {
 /** gh's cooldown: once GitHub answers with a rate limit, every gh call fails at once until the limit resets. */
 export const ghCooldown = createCooldown('gh', ghReset);
 
-export async function gh(args: string[], input?: string, cools = true, acceptPartial = false): Promise<string> {
+export async function gh(args: string[], input?: string, cools = true): Promise<string> {
     const command = toolCommand('gh');
 
     if (!command) throw new Error(`${missingTool('gh')}. Install it with \`brew install gh\` or set GH_PATH.`);
@@ -284,17 +298,6 @@ export async function gh(args: string[], input?: string, cools = true, acceptPar
     if (result.code !== 0) {
         if (cools) await ghCooldown.failed(result.stderr || result.detail);
 
-        // Progress batches can retain successful aliases when GraphQL returns per-PR errors.
-        if (acceptPartial) {
-            try {
-                const partial = JSON.parse(result.stdout) as { data?: unknown; errors?: unknown[] };
-
-                if (partial.data && Array.isArray(partial.errors) && partial.errors.length) return result.stdout;
-            } catch {
-                /* A failed command without a partial GraphQL response remains a failed read. */
-            }
-        }
-
         throw new Error(`gh ${args.slice(0, 2).join(' ')} failed: ${result.detail}`);
     }
 
@@ -305,21 +308,34 @@ export async function gh(args: string[], input?: string, cools = true, acceptPar
 
 export async function graphql<T>(
     query: string,
-    vars: Record<string, string | number | string[] | null>,
-    run: (args: string[]) => Promise<string> = gh,
+    vars: GitHubGraphqlVariables,
+    run?: (args: string[]) => Promise<string>,
+    options?: GitHubGraphqlOptions & {
+        client?: Pick<GitHubHttpClient, 'graphql'>;
+        cooldown?: Cooldown;
+    },
 ): Promise<T> {
-    const args = ['api', 'graphql', '-f', `query=${query}`];
+    if (run) {
+        const args = ['api', '--hostname', 'github.com', 'graphql', '-f', `query=${query}`];
 
-    for (const [key, value] of Object.entries(vars)) {
-        if (value === null) continue;
+        for (const [key, value] of Object.entries(vars)) {
+            if (value === null || value === undefined) continue;
 
-        if (Array.isArray(value)) args.push(...value.flatMap((v) => ['-f', `${key}[]=${v}`]));
-        else args.push(typeof value === 'number' ? '-F' : '-f', `${key}=${value}`);
+            if (Array.isArray(value)) args.push(...value.flatMap((v) => ['-f', `${key}[]=${v}`]));
+            else args.push(typeof value === 'number' ? '-F' : '-f', `${key}=${value}`);
+        }
+
+        const out = await run(args);
+
+        return loopTrace.span('gh parse', () => JSON.parse(out)) as T;
     }
 
-    const out = await run(args);
+    const client =
+        options?.client || options?.cooldown
+            ? withGraphqlCooldown(options.client ?? rawGitHubHttpClient, options.cooldown ?? ghCooldown)
+            : boardGitHubHttpClient;
 
-    return loopTrace.span('gh parse', () => JSON.parse(out)) as T;
+    return client.graphql<T>(query, vars, options?.allowPartialData ? { allowPartialData: true } : undefined);
 }
 
 /** How far before its `since` a change check looks, so a clock behind GitHub's misses no change. */
@@ -354,14 +370,48 @@ async function readServerGhToken(): Promise<string> {
     return result.stdout;
 }
 
-/** Shared in-process HTTP client for conditional GitHub REST reads; reuses one cached token in memory. */
+/** Shared in-process HTTP client for conditional GitHub REST and GraphQL reads; reuses one cached token in memory. */
 const rawGitHubHttpClient = createGitHubHttpClient({
     readGhToken: readServerGhToken,
     parseJson: (text) => loopTrace.span('gh parse', () => JSON.parse(text)),
 });
 
-/** Wraps a GitHub HTTP client with rate-limit cooldown checks and updates. */
-function withCooldown(
+/** Wraps a GitHub HTTP client's GraphQL read method with rate-limit cooldown checks and updates. */
+function withGraphqlCooldown(
+    client: Pick<GitHubHttpClient, 'graphql'>,
+    cooldown: Cooldown = ghCooldown,
+): Pick<GitHubHttpClient, 'graphql'> {
+    return {
+        async graphql<T>(
+            query: string,
+            variables?: GitHubGraphqlVariables,
+            options?: GitHubGraphqlOptions,
+        ): Promise<T> {
+            cooldown.check();
+
+            try {
+                const answer = await client.graphql<T>(query, variables, options);
+                const errors =
+                    answer && typeof answer === 'object' && 'errors' in answer
+                        ? (answer as { errors?: unknown }).errors
+                        : undefined;
+                const rateLimit = Array.isArray(errors) ? graphqlRateLimitDetail(errors) : null;
+
+                if (rateLimit) await cooldown.failed(rateLimit);
+                else cooldown.succeeded();
+
+                return answer;
+            } catch (err) {
+                await cooldown.failed(message(err));
+
+                throw err;
+            }
+        },
+    };
+}
+
+/** Wraps a GitHub HTTP client's conditional GET method with rate-limit cooldown checks and updates. */
+function withGetIfChangedCooldown(
     client: Pick<GitHubHttpClient, 'getIfChanged'>,
     cooldown: Cooldown = ghCooldown,
 ): Pick<GitHubHttpClient, 'getIfChanged'> {
@@ -384,7 +434,18 @@ function withCooldown(
     };
 }
 
-const boardGitHubHttpClient = withCooldown(rawGitHubHttpClient, ghCooldown);
+/** Wraps a GitHub HTTP client with rate-limit cooldown checks and updates. */
+function withCooldown(
+    client: Pick<GitHubHttpClient, 'getIfChanged' | 'graphql'>,
+    cooldown: Cooldown = ghCooldown,
+): Pick<GitHubHttpClient, 'getIfChanged' | 'graphql'> {
+    return {
+        ...withGetIfChangedCooldown(client, cooldown),
+        ...withGraphqlCooldown(client, cooldown),
+    };
+}
+
+export const boardGitHubHttpClient = withCooldown(rawGitHubHttpClient, ghCooldown);
 
 let authGeneration = 0;
 
@@ -415,7 +476,7 @@ export async function getIfChanged<T>(
     client: Pick<GitHubHttpClient, 'getIfChanged'> = rawGitHubHttpClient,
     cooldown: Cooldown = ghCooldown,
 ): Promise<Tagged<T> | null> {
-    return withCooldown(client, cooldown).getIfChanged<T>(path, etag);
+    return withGetIfChangedCooldown(client, cooldown).getIfChanged<T>(path, etag);
 }
 
 /** Check list access without loading issue bodies, history or PR evidence. */

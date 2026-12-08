@@ -1,7 +1,213 @@
 // Spawned board fixtures supply project observations at the discovery seam, record launches at the launch seam,
-// and answer conditional GitHub REST reads offline from FAKE_GH_STATE.
-import { appendFileSync, readFileSync } from 'node:fs';
+// and answer conditional GitHub REST and GraphQL reads offline from FAKE_GH_STATE.
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
+
+interface FakeIssue {
+    __typename?: string;
+    id: string;
+    number: number;
+    state?: string;
+    stateReason?: string | null;
+    closedAt?: string | null;
+    updatedAt?: string;
+    body?: string;
+    title?: string;
+    labels?: { nodes: { name: string }[] };
+    repository?: { nameWithOwner: string };
+    parent?: { number: number; repository: { nameWithOwner: string } } | null;
+    closedByPullRequestsReferences?: {
+        nodes: { id?: string; url?: string; body?: string; mergedAt?: string | null; [key: string]: unknown }[];
+    };
+    [key: string]: unknown;
+}
+
+interface FakeGhState {
+    changes?: unknown[];
+    items?: { content?: FakeIssue }[];
+    repoIssues?: Record<string, FakeIssue[]>;
+    unindexed?: string[];
+    builds?: unknown[];
+    blocked?: unknown[];
+    active?: unknown[];
+    details?: Record<string, unknown>;
+    readHold?: string;
+    fail?: string;
+}
+
+function loadRepoIssues(options: FakeGhState): Record<string, FakeIssue[]> {
+    const repoIssues: Record<string, FakeIssue[]> = {};
+
+    for (const [repo, list] of Object.entries(options.repoIssues ?? {})) repoIssues[repo] = [...list];
+
+    for (const { content } of options.items ?? []) {
+        if (!content || content.__typename !== 'Issue' || !content.repository?.nameWithOwner) continue;
+
+        const repo = content.repository.nameWithOwner;
+
+        repoIssues[repo] ??= [];
+
+        if (!repoIssues[repo].some((issue) => issue.id === content.id)) repoIssues[repo].push(content);
+    }
+
+    return repoIssues;
+}
+
+/** An issue as the board query reads it: no body, and its linked PRs by id without body or merge time. */
+function readIssueNode(content: FakeIssue) {
+    return {
+        ...content,
+        body: undefined,
+        ...(content.closedByPullRequestsReferences && {
+            closedByPullRequestsReferences: {
+                nodes: content.closedByPullRequestsReferences.nodes.map(
+                    ({ body: _body, mergedAt: _mergedAt, ...pr }) => ({
+                        ...pr,
+                        id: pr.id ?? pr.url,
+                    }),
+                ),
+            },
+        }),
+    };
+}
+
+/** A closed issue as the light queries read it: its close, its labels, and its parent's id and labels. */
+function lightIssue(issue: FakeIssue, repoIssues: Record<string, FakeIssue[]>) {
+    const parent =
+        issue.parent &&
+        (repoIssues[issue.parent.repository.nameWithOwner] ?? []).find((p) => p.number === issue.parent!.number);
+
+    return {
+        id: issue.id,
+        closedAt: issue.closedAt ?? null,
+        stateReason: issue.stateReason ?? null,
+        labels: issue.labels,
+        parent: issue.parent
+            ? { id: parent?.id ?? `I_${issue.parent.number}`, labels: parent?.labels ?? { nodes: [] } }
+            : null,
+    };
+}
+
+function jsonResponse(payload: unknown, status = 200): Response {
+    return new Response(JSON.stringify(payload), {
+        status,
+        headers: { 'content-type': 'application/json' },
+    });
+}
+
+async function handleGraphql(stateFile: string, init: RequestInit | undefined): Promise<Response> {
+    const body = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as {
+        query?: string;
+        variables?: Record<string, unknown>;
+    };
+    const query = body.query ?? '';
+    const variables = body.variables ?? {};
+
+    appendFileSync(stateFile + '.http', JSON.stringify(['http-graphql', query, JSON.stringify(variables)]) + '\n');
+
+    const options = JSON.parse(readFileSync(stateFile, 'utf8')) as FakeGhState;
+
+    if (options.readHold) {
+        appendFileSync(stateFile + '.http', '["read-held"]\n');
+
+        while (!existsSync(options.readHold)) await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+
+    if (options.fail === 'read') return new Response('Bad Gateway', { status: 502 });
+
+    const repoIssues = loadRepoIssues(options);
+    const q = typeof variables.q === 'string' ? variables.q : '';
+
+    if (query.includes('search(type: ISSUE') && q.includes('is:closed')) {
+        const rangeMatch = /closed:(?:>=)?(\S+?)(?:\.\.(\S+))?(?:\s|$)/.exec(q);
+        const repoMatch = /repo:(\S+)/.exec(q);
+        const [from, to] = rangeMatch ? rangeMatch.slice(1) : ['', undefined];
+        const nodes = (repoMatch ? (repoIssues[repoMatch[1]!] ?? []) : [])
+            .filter(
+                (issue) =>
+                    issue.state === 'CLOSED' &&
+                    issue.closedAt &&
+                    Date.parse(issue.closedAt) >= Date.parse(from!) &&
+                    (!to || Date.parse(issue.closedAt) <= Date.parse(to)) &&
+                    !options.unindexed?.includes(issue.id),
+            )
+            .map((issue) => lightIssue(issue, repoIssues));
+
+        return jsonResponse({ data: { search: { pageInfo: { hasNextPage: false, endCursor: null }, nodes } } });
+    }
+
+    if (query.includes('search(type: ISSUE')) {
+        const label = (['build', 'blocked', 'active'] as const).find((l) => q.includes(`label:${l} `));
+        const nodes = label ? { build: options.builds, blocked: options.blocked, active: options.active }[label] : [];
+
+        return jsonResponse({
+            data: { search: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: nodes ?? [] } },
+        });
+    }
+
+    if (query.includes('... on PullRequest { id body mergedAt }')) {
+        const ids = Array.isArray(variables.ids) ? variables.ids.map(String) : [];
+        const prs = Object.values(repoIssues)
+            .flat()
+            .flatMap((c) => c?.closedByPullRequestsReferences?.nodes ?? []);
+        const nodes = ids
+            .map((id) => prs.find((pr) => (pr.id ?? pr.url) === id))
+            .map((pr) => (pr ? { id: pr.id ?? pr.url, body: pr.body, mergedAt: pr.mergedAt ?? null } : null));
+
+        return jsonResponse({ data: { nodes } });
+    }
+
+    if (query.includes('repository(owner:') && query.includes('issues(')) {
+        const light = !query.includes('subIssues(');
+        const state = light ? 'CLOSED' : 'OPEN';
+        const since = typeof variables.since === 'string' ? variables.since : undefined;
+        const owner = typeof variables.owner === 'string' ? variables.owner : '';
+        const name = typeof variables.name === 'string' ? variables.name : '';
+        const issues = repoIssues[`${owner}/${name}`] ?? [];
+        const nodes = issues
+            .filter((issue) => issue.state === state && (!since || (issue.updatedAt ?? '') >= since))
+            .map((issue) => (light ? lightIssue(issue, repoIssues) : readIssueNode(issue)));
+
+        return jsonResponse({
+            data: { repository: { issues: { pageInfo: { hasNextPage: false, endCursor: null }, nodes } } },
+        });
+    }
+
+    if (query.includes('repository(owner:') && query.includes('issue(number:')) {
+        return jsonResponse({ data: { repository: { issue: null } } });
+    }
+
+    if (query.includes('nodes(ids:') && query.includes('subIssues(')) {
+        const ids = Array.isArray(variables.ids) ? variables.ids.map(String) : [];
+        const issues = Object.values(repoIssues).flat();
+
+        return jsonResponse({
+            data: {
+                nodes: ids
+                    .map((id) => issues.find((issue) => issue.id === id))
+                    .map((issue) => (issue ? readIssueNode(issue) : null)),
+            },
+        });
+    }
+
+    if (query.includes('node(id:')) {
+        const id = typeof variables.id === 'string' ? variables.id : '';
+
+        return jsonResponse({ data: { node: options.details?.[id] ?? null } });
+    }
+
+    if (query.includes('nodes(ids:')) {
+        const ids = Array.isArray(variables.ids) ? variables.ids.map(String) : [];
+        const contents = Object.values(repoIssues).flat();
+        const nodes = ids
+            .map((id) => contents.find((c) => c?.id === id))
+            .map((c) => (c ? { id: c.id, body: c.body ?? '' } : null));
+
+        return jsonResponse({ data: { nodes } });
+    }
+
+    return new Response(`Unexpected fake GraphQL query: ${query}`, { status: 400 });
+}
 
 const realFetch = globalThis.fetch;
 
@@ -14,9 +220,13 @@ globalThis.fetch = async (input, init) => {
 
     if (!stateFile) throw new Error(`Offline test blocked GitHub API request to ${url}`);
 
+    if (url === 'https://api.github.com/graphql' && (init?.method ?? 'GET').toUpperCase() === 'POST') {
+        return handleGraphql(stateFile, init);
+    }
+
     appendFileSync(stateFile + '.http', JSON.stringify(['http-get', url]) + '\n');
 
-    const options = JSON.parse(readFileSync(stateFile, 'utf8')) as { changes?: unknown[] };
+    const options = JSON.parse(readFileSync(stateFile, 'utf8')) as FakeGhState;
 
     if (!options.changes) return new Response(null, { status: 304 });
 

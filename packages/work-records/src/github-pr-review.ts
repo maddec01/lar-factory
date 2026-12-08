@@ -2,18 +2,27 @@ import type { LinkedPr } from '@lar-factory/shared';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
+import { getDefaultGitHubHttpClient, type GitHubHttpClient } from './github-http.ts';
 import type { PrLoopState } from './pr-loop.ts';
 
 const exec = promisify(execFile);
 const gh = async (args: string[]) => (await exec('gh', args, { timeout: 30_000, maxBuffer: 16 * 1024 * 1024 })).stdout;
-const graphql = async <T>(query: string, vars: Record<string, string | number | null>, run: typeof gh): Promise<T> => {
-    const args = ['api', 'graphql', '-f', `query=${query}`];
+const ghGraphql = async <T>(
+    query: string,
+    vars: Record<string, string | number | null>,
+    run: (args: string[]) => Promise<string>,
+): Promise<T> => {
+    const args = ['api', '--hostname', 'github.com', 'graphql', '-f', `query=${query}`];
 
     for (const [key, value] of Object.entries(vars))
         if (value !== null) args.push(typeof value === 'number' ? '-F' : '-f', `${key}=${value}`);
 
     return JSON.parse(await run(args)) as T;
 };
+
+export interface ReadGithubPrLoopOptions {
+    httpClient?: Pick<GitHubHttpClient, 'graphql'>;
+}
 
 export interface PrEvent {
     id: string;
@@ -95,15 +104,25 @@ export async function readGithubPrLoop(
     number: number,
     pr: LinkedPr,
     previous: PrLoopState,
-    run: (args: string[]) => Promise<string> = gh,
+    run?: (args: string[]) => Promise<string>,
+    options?: ReadGithubPrLoopOptions,
 ): Promise<PrLoopRead> {
+    const restRun = run ?? gh;
+    const graphql = <T>(text: string, vars: Record<string, string | number | null>): Promise<T> => {
+        if (options?.httpClient) return options.httpClient.graphql<T>(text, vars);
+
+        if (run) return ghGraphql<T>(text, vars, run);
+
+        return getDefaultGitHubHttpClient().graphql<T>(text, vars);
+    };
     const [owner, name] = repo.split('/');
     const read = async (cursor: string | null = null) => {
-        const result = await graphql<{ data: { repository: { pullRequest: Evidence } }; errors?: unknown[] }>(
-            query,
-            { owner: owner!, name: name!, number, cursor },
-            run,
-        );
+        const result = await graphql<{ data: { repository: { pullRequest: Evidence } }; errors?: unknown[] }>(query, {
+            owner: owner!,
+            name: name!,
+            number,
+            cursor,
+        });
 
         if (result.errors?.length || !result.data?.repository?.pullRequest)
             throw new Error('PR review evidence unavailable.');
@@ -111,7 +130,9 @@ export async function readGithubPrLoop(
         return result.data.repository.pullRequest;
     };
     const pages = async (path: string): Promise<Comment[]> => {
-        const result: unknown = JSON.parse(await run(['api', '--paginate', '--slurp', `${path}?per_page=100`]));
+        const result: unknown = JSON.parse(
+            await restRun(['api', '--hostname', 'github.com', '--paginate', '--slurp', `${path}?per_page=100`]),
+        );
 
         if (!Array.isArray(result) || result.some((page) => !Array.isArray(page)))
             throw new Error('PR feedback unavailable.');
@@ -157,7 +178,6 @@ export async function readGithubPrLoop(
                     }
                 `,
                 { owner: owner!, name: name!, number, cursor },
-                run,
             );
             const threads = result.data?.repository?.pullRequest?.reviewThreads;
 
@@ -197,7 +217,6 @@ export async function readGithubPrLoop(
                             }
                         `,
                         { id: thread.id, cursor: page.pageInfo.endCursor },
-                        run,
                     );
 
                     if (more.errors?.length || !more.data?.node?.comments)
@@ -273,7 +292,12 @@ export async function readGithubPrLoop(
             if (!permissions.has(user.login)) {
                 try {
                     const permission = JSON.parse(
-                        await run(['api', `repos/${repo}/collaborators/${encodeURIComponent(user.login)}/permission`]),
+                        await restRun([
+                            'api',
+                            '--hostname',
+                            'github.com',
+                            `repos/${repo}/collaborators/${encodeURIComponent(user.login)}/permission`,
+                        ]),
                     );
 
                     permissions.set(user.login, ['write', 'maintain', 'admin'].includes(permission.permission));
@@ -306,8 +330,10 @@ export async function readGithubPrLoop(
 
     try {
         const rules: { type: string; parameters?: { required_status_checks?: { context: string }[] } }[][] = JSON.parse(
-            await run([
+            await restRun([
                 'api',
+                '--hostname',
+                'github.com',
                 '--paginate',
                 '--slurp',
                 `repos/${repo}/rules/branches/${encodeURIComponent(first.baseRefName)}?per_page=100`,

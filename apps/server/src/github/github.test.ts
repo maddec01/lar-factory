@@ -11,10 +11,17 @@ import { createCooldown } from '../tools/cooldown.ts';
 import { lookUpTools, probeGh } from '../tools/tools.ts';
 import {
     boardGitHubHttpClient,
+    branchExists,
+    checkIssueListAccess,
+    commitTree,
+    defaultBranchHead,
     getIfChanged,
     ghCooldown,
+    ghQuotaLow,
     graphql,
     invalidateGitHubAuthCache,
+    readIssue,
+    readPrBody,
     readPrProgressBatch,
     repositoryAccess,
 } from './github.ts';
@@ -168,15 +175,12 @@ test('default board structureProvider 429 triggers ghCooldown and blocks the nex
         fakeGh,
         `#!/usr/bin/env node
 const args = process.argv.slice(2);
-if (args[0] === 'api' && args[1] === 'rate_limit') {
-    process.stdout.write(JSON.stringify({resources:{core:{limit:5000,remaining:0,reset:Math.floor(Date.now()/1000)+60}}}));
-    process.exit(0);
-}
 if (args[0] === 'auth' && args[1] === 'token') {
     process.stdout.write('board-test-token\\n');
     process.exit(0);
 }
-process.stdout.write(JSON.stringify({number:1,title:'T',body:'',labels:[{name:'linked-work'}],comments:1,updated_at:'1'}));
+process.stderr.write('unexpected gh call: ' + args.join(' ') + '\\n');
+process.exit(1);
 `,
         { mode: 0o755 },
     );
@@ -184,17 +188,37 @@ process.stdout.write(JSON.stringify({number:1,title:'T',body:'',labels:[{name:'l
     vi.stubEnv('GH_PATH', fakeGh);
     vi.stubEnv('GH_TOKEN', '');
     vi.stubEnv('GITHUB_TOKEN', '');
-    vi.stubGlobal(
-        'fetch',
-        async () =>
-            new Response(JSON.stringify({ message: 'Too Many Requests' }), {
-                status: 429,
-                headers: { 'retry-after': '60' },
-            }),
-    );
+
+    let rateLimitCalls = 0;
+
+    vi.stubGlobal('fetch', async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+
+        if (url === 'https://api.github.com/rate_limit') {
+            rateLimitCalls++;
+
+            return new Response(
+                JSON.stringify({
+                    resources: {
+                        core: { limit: 5000, remaining: 0, reset: Math.floor(Date.now() / 1000) + 60 },
+                        graphql: { limit: 5000, remaining: 4000, reset: Math.floor(Date.now() / 1000) + 60 },
+                    },
+                }),
+                { status: 200 },
+            );
+        }
+
+        return new Response(JSON.stringify({ message: 'Too Many Requests' }), {
+            status: 429,
+            headers: { 'retry-after': '60' },
+        });
+    });
 
     await assert.rejects(structureProvider().read('a/b', 1), /HTTP 429/);
     assert.ok(ghCooldown.until() > Date.now(), 'default board structureProvider 429 starts ghCooldown');
+    assert.equal(rateLimitCalls, 1, 'cooldown reset reads /rate_limit through the HTTP client without spawning gh api');
+    assert.equal(await ghQuotaLow(), true, 'ghQuotaLow bypasses active ghCooldown via rawGitHubHttpClient');
+    assert.equal(rateLimitCalls, 2);
     assert.equal(getDefaultGitHubHttpClient(), boardGitHubHttpClient);
     await assert.rejects(getIfChanged('repos/a/b/issues', undefined), /gh is rate limited/);
     await assert.rejects(boardGitHubHttpClient.get('repos/a/b/labels'), /gh is rate limited/);
@@ -311,4 +335,143 @@ test('GraphQL reads report HTTP 403/429 and GraphQL rate-limit errors to cooldow
     assert.equal(batch.get('acme/api#1')?.status, 'fulfilled');
     assert.equal(batch.get('acme/api#2')?.status, 'rejected');
     assert.ok(partialCooldown.until() > Date.now(), 'partial-data rate-limit error updates cooldown');
+});
+
+test('repositoryAccess reads permissions and x-oauth-scopes through GitHubHttpClient', async () => {
+    const cases = [
+        {
+            scopes: 'repo, read:org',
+            isPrivate: true,
+            expected: { push: true, triage: true, issues: true, tokenWrites: true },
+        },
+        {
+            scopes: 'public_repo',
+            isPrivate: false,
+            expected: { push: true, triage: true, issues: true, tokenWrites: true },
+        },
+        {
+            scopes: 'public_repo',
+            isPrivate: true,
+            expected: { push: true, triage: true, issues: true, tokenWrites: false },
+        },
+        {
+            scopes: 'read:org',
+            isPrivate: false,
+            expected: { push: true, triage: true, issues: true, tokenWrites: false },
+        },
+        {
+            scopes: null,
+            isPrivate: false,
+            expected: { push: true, triage: true, issues: true },
+        },
+    ] as const;
+
+    for (const entry of cases) {
+        const client = createGitHubHttpClient({
+            env: { GH_TOKEN: 'test-token' },
+            fetch: async (input) => {
+                const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+
+                assert.equal(url, 'https://api.github.com/repos/team/app');
+
+                return new Response(
+                    JSON.stringify({
+                        permissions: { push: true, triage: true },
+                        has_issues: true,
+                        private: entry.isPrivate,
+                    }),
+                    {
+                        status: 200,
+                        headers: entry.scopes ? { 'x-oauth-scopes': entry.scopes } : {},
+                    },
+                );
+            },
+        });
+
+        assert.deepEqual(await repositoryAccess('team/app', undefined, client), entry.expected);
+    }
+});
+
+test('server REST helpers use GitHubHttpClient and preserve 404 and error semantics', async () => {
+    const urls: string[] = [];
+    const client = createGitHubHttpClient({
+        env: { GH_TOKEN: 'test-token' },
+        fetch: async (input) => {
+            const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+
+            urls.push(url);
+
+            if (url === 'https://api.github.com/repos/o/r/issues?state=open&per_page=1')
+                return new Response('[]', { status: 200 });
+
+            if (url === 'https://api.github.com/repos/o/r/pulls/12')
+                return new Response(JSON.stringify({ body: 'PR body' }), { status: 200 });
+
+            if (url === 'https://api.github.com/repos/o/r')
+                return new Response(JSON.stringify({ default_branch: 'main' }), { status: 200 });
+
+            if (url === 'https://api.github.com/repos/o/r/git/ref/heads/main')
+                return new Response(JSON.stringify({ object: { sha: 'abc123' } }), { status: 200 });
+
+            if (url === 'https://api.github.com/repos/o/r/git/ref/heads/missing')
+                return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
+
+            if (url === 'https://api.github.com/repos/o/r/git/ref/heads/broken')
+                return new Response(JSON.stringify({ message: 'Bad Gateway' }), { status: 502 });
+
+            if (url === 'https://api.github.com/repos/o/r/git/trees/abc123?recursive=1')
+                return new Response(
+                    JSON.stringify({
+                        sha: 'tree1',
+                        truncated: false,
+                        tree: [
+                            { path: 'README.md', mode: '100644', type: 'blob', sha: 'b1' },
+                            { path: 'docs', mode: '040000', type: 'tree', sha: 't1' },
+                        ],
+                    }),
+                    { status: 200 },
+                );
+
+            if (url === 'https://api.github.com/repos/o/r/issues/5')
+                return new Response(
+                    JSON.stringify({
+                        number: 5,
+                        title: 'Open issue',
+                        url: 'https://api.github.com/repos/o/r/issues/5',
+                        html_url: 'https://github.com/o/r/issues/5',
+                        body: 'Details',
+                        labels: [{ name: 'bug' }],
+                        state: 'open',
+                    }),
+                    { status: 200 },
+                );
+
+            if (url === 'https://api.github.com/repos/o/r/issues/99')
+                return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
+
+            return new Response(JSON.stringify({ message: 'Server Error' }), { status: 500 });
+        },
+    });
+
+    await checkIssueListAccess('o/r', undefined, client);
+    assert.equal(await readPrBody('https://github.com/o/r/pull/12', undefined, client), 'PR body');
+    assert.deepEqual(await defaultBranchHead('o/r', undefined, client), { branch: 'main', sha: 'abc123' });
+
+    const tree = await commitTree('o/r', 'abc123', undefined, client);
+
+    assert.equal(tree.sha, 'tree1');
+    assert.deepEqual([...tree.files.keys()], ['README.md']);
+    assert.equal(await branchExists('o/r', 'main', undefined, client), true);
+    assert.equal(await branchExists('o/r', 'missing', undefined, client), false);
+    await assert.rejects(branchExists('o/r', 'broken', undefined, client), /HTTP 502/);
+    assert.deepEqual(await readIssue('o/r', 5, undefined, client), {
+        number: 5,
+        title: 'Open issue',
+        url: 'https://github.com/o/r/issues/5',
+        text: 'Details',
+        kind: 'bug',
+    });
+    await assert.rejects(readIssue('o/r', 99, undefined, client), /HTTP 404/);
+    await assert.rejects(readIssue('o/r', 100, undefined, client), /HTTP 500/);
+    assert.ok(urls.every((url) => url.startsWith('https://api.github.com/')));
 });

@@ -1,3 +1,4 @@
+import type { GitHubHttpClient } from '@lar-factory/work-records/github-http';
 import { afterEach, expect, test, vi } from 'vite-plus/test';
 
 vi.mock('../tools/run-tool.ts', () => ({
@@ -72,7 +73,7 @@ test('GitHub retains the provider blocker of failed checks', async () => {
     expect(evidence.blockers.length).toBeGreaterThan(0);
 });
 
-test('merge pre-reads use the in-process GraphQL client while branch rules and mergePullRequest stay on gh pinned to github.com under conflicting GH_HOST', async () => {
+test('merge pre-reads and paginated branch rules use the in-process HTTP client while mergePullRequest stays on gh pinned to github.com under conflicting GH_HOST', async () => {
     const ghCalls: string[][] = [];
 
     vi.mocked(runTool).mockImplementation(async (file, args) => {
@@ -95,8 +96,6 @@ test('merge pre-reads use the in-process GraphQL client while branch rules and m
             };
         }
 
-        if (args[0] === 'api') return { code: 0, stdout: '[[]]', stderr: '', detail: '' };
-
         throw new Error(`Unexpected gh args: ${args.join(' ')}`);
     });
 
@@ -107,35 +106,73 @@ test('merge pre-reads use the in-process GraphQL client while branch rules and m
     vi.stubEnv('GITHUB_TOKEN', '');
 
     const fetchQueries: string[] = [];
+    const fetchRuleUrls: string[] = [];
 
     vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
         const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
 
-        expect(url).toBe('https://api.github.com/graphql');
         expect(((init?.headers ?? {}) as Record<string, string>).Authorization).toBe('Bearer merge-test-token');
 
-        const payload = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as { query: string };
+        if (url === 'https://api.github.com/graphql') {
+            const payload = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as { query: string };
 
-        fetchQueries.push(payload.query);
+            fetchQueries.push(payload.query);
 
-        return new Response(JSON.stringify({ data: { repository: repo } }), { status: 200 });
+            return new Response(JSON.stringify({ data: { repository: repo } }), { status: 200 });
+        }
+
+        fetchRuleUrls.push(url);
+
+        if (url === 'https://api.github.com/repos/o/r/rules/branches/main?per_page=100') {
+            return new Response(
+                JSON.stringify([{ type: 'pull_request', parameters: { allowed_merge_methods: ['merge', 'squash'] } }]),
+                {
+                    status: 200,
+                    headers: {
+                        link: '<https://api.github.com/repos/o/r/rules/branches/main?per_page=100&page=2>; rel="next"',
+                    },
+                },
+            );
+        }
+
+        if (url === 'https://api.github.com/repos/o/r/rules/branches/main?per_page=100&page=2') {
+            return new Response(JSON.stringify([{ type: 'required_linear_history' }]), { status: 200 });
+        }
+
+        throw new Error(`Unexpected fetch URL: ${url}`);
     });
 
     const provider = githubMerge();
+    const readiness = await provider.read('o/r', 8);
 
-    await provider.read('o/r', 8);
+    expect(readiness).toMatchObject({ methods: ['squash'], defaultMethod: 'squash', blockers: [] });
     await provider.merge('o/r', 8, 'abc', 'squash');
 
     expect(fetchQueries).toHaveLength(2);
     expect(fetchQueries.every((query) => !query.includes('mergePullRequest'))).toBe(true);
+    expect(fetchRuleUrls).toEqual([
+        'https://api.github.com/repos/o/r/rules/branches/main?per_page=100',
+        'https://api.github.com/repos/o/r/rules/branches/main?per_page=100&page=2',
+    ]);
 
     const apiCalls = ghCalls.filter((args) => args[0] === 'api');
 
-    expect(apiCalls.length).toBe(2);
-    expect(apiCalls.every((args) => args[1] === '--hostname' && args[2] === 'github.com')).toBe(true);
+    expect(apiCalls).toHaveLength(1);
+    expect(apiCalls[0]!.slice(0, 3)).toEqual(['api', '--hostname', 'github.com']);
+    expect(apiCalls[0]!.join(' ')).toContain('mergePullRequest');
+});
 
-    const ghGraphqlCalls = apiCalls.filter((args) => args.includes('graphql'));
+test('githubMerge routes reads through an injected HTTP client without invoking run', async () => {
+    const run = vi.fn(async (_args: string[]) => '');
+    const httpClient = {
+        graphql: vi.fn(async () => ({ data: { repository: repo } })) as GitHubHttpClient['graphql'],
+        getPages: vi.fn(async () => [[{ type: 'merge_queue' }]]) as GitHubHttpClient['getPages'],
+    };
+    const provider = githubMerge(run, httpClient);
+    const readiness = await provider.read('o/r', 8);
 
-    expect(ghGraphqlCalls).toHaveLength(1);
-    expect(ghGraphqlCalls[0]!.join(' ')).toContain('mergePullRequest');
+    expect(readiness.blockers.join(' ')).toContain('merge queue');
+    expect(httpClient.graphql).toHaveBeenCalledTimes(1);
+    expect(httpClient.getPages).toHaveBeenCalledWith('repos/o/r/rules/branches/main?per_page=100');
+    expect(run).not.toHaveBeenCalled();
 });

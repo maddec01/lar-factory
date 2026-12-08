@@ -1,7 +1,7 @@
 import { type LinkedPr, type MergeMethod } from '@lar-factory/shared';
 
 import type { MergeProvider } from '../config/pr-merge.ts';
-import { gh, graphql } from './github.ts';
+import { boardGitHubHttpClient, gh, graphql, type GitHubHttpClient } from './github.ts';
 
 interface MergePr {
     id: string;
@@ -33,8 +33,12 @@ interface Rule {
 
 /** https://docs.github.com/en/graphql/reference/pulls#mergepullrequestinput
  * https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch */
-export function githubMerge(run?: (args: string[]) => Promise<string>): MergeProvider {
+export function githubMerge(
+    run?: (args: string[]) => Promise<string>,
+    httpClient?: Pick<GitHubHttpClient, 'getPages' | 'graphql'>,
+): MergeProvider {
     const restRun = run ?? gh;
+    const graphqlOptions = httpClient ? { client: httpClient } : undefined;
 
     return {
         async read(repo, number) {
@@ -73,7 +77,8 @@ export function githubMerge(run?: (args: string[]) => Promise<string>): MergePro
                     }
                 `,
                 { owner: owner!, name: name!, number },
-                run,
+                httpClient ? undefined : run,
+                graphqlOptions,
             );
             const repository = result.data?.repository;
             const pr = repository?.pullRequest;
@@ -119,16 +124,12 @@ export function githubMerge(run?: (args: string[]) => Promise<string>): MergePro
                 blockers.push('Checks are running, failed or unknown.');
 
             // Read effective branch rules, including inherited organization rules and permitted methods.
-            const pages: Rule[][] = JSON.parse(
-                await restRun([
-                    'api',
-                    '--hostname',
-                    'github.com',
-                    '--paginate',
-                    '--slurp',
-                    `repos/${repo}/rules/branches/${encodeURIComponent(pr.baseRefName)}?per_page=100`,
-                ]),
-            );
+            const rulesPath = `repos/${repo}/rules/branches/${encodeURIComponent(pr.baseRefName)}?per_page=100`;
+            const pages: Rule[][] = httpClient
+                ? await httpClient.getPages<Rule[]>(rulesPath)
+                : run
+                  ? JSON.parse(await run(['api', '--hostname', 'github.com', '--paginate', '--slurp', rulesPath]))
+                  : await boardGitHubHttpClient.getPages<Rule[]>(rulesPath);
 
             if (!Array.isArray(pages) || pages.some((page) => !Array.isArray(page)))
                 throw new Error('GitHub branch policies are unavailable.');
@@ -208,7 +209,8 @@ export function githubMerge(run?: (args: string[]) => Promise<string>): MergePro
                     }
                 `,
                 { owner: owner!, name: name!, number },
-                run,
+                httpClient ? undefined : run,
+                graphqlOptions,
             );
 
             if (!data?.repository?.pullRequest?.id) throw new Error('GitHub PR identity is unavailable.');

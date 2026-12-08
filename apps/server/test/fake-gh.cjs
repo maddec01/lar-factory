@@ -23,16 +23,6 @@ delete options.items;
 
 const output = (value) => process.stdout.write(JSON.stringify(value));
 
-// GitHub's rate_limit costs no quota, so it stays out of the calls the tests count. options.remaining sets what is left.
-if (args[0] === 'api' && args[1] === 'rate_limit') {
-    const remaining = options.remaining ?? 5000;
-
-    output({
-        resources: { core: { limit: 5000, remaining, reset: 1 }, graphql: { limit: 5000, remaining, reset: 1 } },
-    });
-    process.exit(0);
-}
-
 fs.appendFileSync(process.env.FAKE_GH_STATE + '.calls', JSON.stringify(args) + '\n');
 
 if (args[0] === 'api' && args[1] === '--hostname') {
@@ -217,28 +207,9 @@ const main = async () => {
         throw new Error('Factory configuration must come from local settings');
     }
 
-    // What the login may do in a repository: push and triage unless options.canPush says false, with issues turned on.
-    if (
-        args[0] === 'api' &&
-        /^repos\/[\w.-]+\/[\w.-]+$/.test(args[1]) &&
-        args.some((a) => a.includes('.permissions.push'))
-    ) {
-        const scope = options.oauthScopes === null ? '' : `X-OAuth-Scopes: ${options.oauthScopes ?? 'repo'}\r\n`;
-
-        if (args.includes('--include')) process.stdout.write(`HTTP/2.0 200 OK\r\n${scope}\r\n`);
-
-        return void output({
-            push: options.canPush !== false,
-            triage: options.canPush !== false,
-            issues: true,
-            private: options.privateRepo === true,
-        });
-    }
-
-    // Onboarding's PR: the default branch is main at commit abc123, and options.fail names the call that fails. An
-    // opened PR goes in options.prs, by URL, with its state, which a test changes to MERGED to merge it; gh pr close and
-    // gh pr reopen change it too. options.branches holds the lar-factory/ branches that exist, each with its open PR's
-    // URL or null.
+    // Onboarding's PR: options.fail names the call that fails. An opened PR goes in options.prs, by URL, with its
+    // state, which a test changes to MERGED to merge it; gh pr close and gh pr reopen change it too. options.branches
+    // holds the lar-factory/ branches that exist, each with its open PR's URL or null.
     const fail = (call, text) => {
         if (options.fail !== call) return false;
 
@@ -248,41 +219,8 @@ const main = async () => {
         return true;
     };
 
-    if (args[0] === 'api' && /^repos\/[\w.-]+\/[\w.-]+$/.test(args[1]) && args.includes('.default_branch'))
-        return void process.stdout.write('main\n');
-
-    if (args[0] === 'api' && args[1].endsWith('/git/ref/heads/main')) return void process.stdout.write('abc123\n');
-
-    // The default branch's files at abc123: options.files, or none.
-    if (args[0] === 'api' && args[1].endsWith('/git/trees/abc123?recursive=1')) {
-        return void (
-            fail('tree', 'HTTP 502: Bad Gateway\n') ||
-            output({
-                sha: 'tree0',
-                truncated: false,
-                tree: (options.files ?? []).map((path) => ({
-                    path,
-                    mode: '100644',
-                    type: 'blob',
-                    sha: `blob-${path}`,
-                })),
-            })
-        );
-    }
-
     if (args[0] === 'api' && /\/git\/blobs\/blob-/.test(args[1]))
         return void process.stdout.write(`# ${args[1].split('/git/blobs/blob-')[1]}\n`);
-
-    const ref = args[0] === 'api' && /\/git\/ref\/heads\/(lar-factory\/.+)$/.exec(args[1])?.[1];
-
-    if (ref) {
-        if (options.branches && ref in options.branches) return void process.stdout.write('def456\n');
-
-        process.stderr.write('gh: Not Found (HTTP 404)\n');
-        process.exitCode = 1;
-
-        return;
-    }
 
     if (args[0] === 'pr' && args[1] === 'list' && args.includes('--head')) {
         return void process.stdout.write(`${options.branches?.[args[args.indexOf('--head') + 1]] ?? ''}\n`);
@@ -326,46 +264,6 @@ const main = async () => {
 
     if (args[0] === 'api' && args[1] === 'graphql') {
         throw new Error('Unexpected gh api graphql call; GraphQL reads must use the in-process HTTP client');
-    }
-
-    // REST issue reads include the native type and original body used by picking and structural recovery.
-    const restIssue = args[0] === 'api' && /^repos\/(.+\/.+)\/issues\/(\d+)$/.exec(args[1]);
-
-    if (restIssue && !args.includes('PATCH')) {
-        if (options.specReadHold && fs.existsSync(options.specReadHold)) {
-            fs.appendFileSync(process.env.FAKE_GH_STATE + '.calls', '["spec-held"]\n');
-            await new Promise((resolve) => {
-                const ready = () => {
-                    if (!fs.existsSync(options.specReadHold)) {
-                        watcher.close();
-                        resolve();
-                    }
-                };
-                const watcher = fs.watch(dirname(options.specReadHold), ready);
-
-                ready();
-            });
-        }
-
-        const issue = (options.repoIssues?.[restIssue[1]] ?? []).find((issue) => issue.number === Number(restIssue[2]));
-
-        if (!issue) {
-            process.stderr.write('HTTP 404: Not Found');
-            process.exitCode = 1;
-
-            return;
-        }
-
-        return output({
-            number: issue.number,
-            title: issue.title,
-            html_url: issue.url,
-            body: issue.body ?? '',
-            labels: issue.labels?.nodes ?? [],
-            state: issue.state.toLowerCase(),
-            type: issue.issueType ?? null,
-            updated_at: issue.updatedAt,
-        });
     }
 
     // A ticket observation, defaulting to open with no one assigned. Keep explicit fixture observations separate from
@@ -523,40 +421,11 @@ const main = async () => {
         return;
     }
 
-    // An issue read: options.issues can override its labels.
-    if (args[0] === 'api' && /^repos\/[\w.-]+\/[\w.-]+\/issues\/\d+$/.test(args[1])) {
-        const [, owner, repo, , number] = args[1].split('/');
-        const content = options.repoIssues?.[`${owner}/${repo}`]?.find((issue) => issue.number === Number(number));
-        const issue = options.issues?.[args[1].slice('repos/'.length)] ?? (content && { labels: content.labels.nodes });
-
-        if (!issue) {
-            process.stderr.write('HTTP 404: Not Found');
-            process.exitCode = 1;
-
-            return;
-        }
-
-        return output(issue);
-    }
-
     if (options.writeDelay && ['edit', 'close'].includes(args[1]))
         await new Promise((r) => setTimeout(r, options.writeDelay));
 
     // Deletes leave options.items alone, like a GitHub read that still lags behind.
     if (args[0] === 'issue' && args[1] === 'close') return;
-
-    // A PR read: options.liveBodies holds bodies edited since the board's read.
-    if (args[0] === 'api' && /^repos\/[\w.-]+\/[\w.-]+\/pulls\/\d+$/.test(args[1])) {
-        if (options.prReadDelay) await new Promise((r) => setTimeout(r, options.prReadDelay));
-
-        const url = `https://github.com/${args[1].slice('repos/'.length).replace('/pulls/', '/pull/')}`;
-        const read = Object.values(options.repoIssues ?? {})
-            .flat()
-            .flatMap((issue) => issue.closedByPullRequestsReferences?.nodes ?? [])
-            .find((pr) => pr.url === url);
-
-        return output({ url, body: options.liveBodies?.[url] ?? read?.body ?? null });
-    }
 
     if (args[0] === 'api' && args[2] === 'PATCH') {
         if (options.prEditHold)
@@ -594,7 +463,12 @@ const main = async () => {
         return output({});
     }
 
-    if (args[0] === 'api') {
+    if (
+        args[0] === 'api' &&
+        args[1] === '--method' &&
+        args[2] === 'POST' &&
+        /^repos\/[\w.-]+\/[\w.-]+\/issues$/.test(args[3] ?? '')
+    ) {
         const repo = args[3].slice('repos/'.length, -'/issues'.length);
 
         return output({
@@ -603,6 +477,10 @@ const main = async () => {
             html_url: `https://github.com/${repo}/issues/900001`,
             updated_at: '2026-10-21T10:00:00Z',
         });
+    }
+
+    if (args[0] === 'api') {
+        throw new Error(`Unexpected gh api call (${args.join(' ')}); read-only REST calls must use the HTTP client`);
     }
 
     throw new Error('Unexpected fake gh command');

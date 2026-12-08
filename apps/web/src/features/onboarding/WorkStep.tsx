@@ -27,7 +27,6 @@ export function WorkStep({ run, detection }: { run: Run; detection: SetupDetecti
     const connections = connectionOptions(run.repo!, repos);
     const selected = connectionsOf(run.repo!, answers.role, run.choices, repos);
     const skills = skillOptions(detection);
-    const azure = onAzure(detection.repo);
     const tracker = trackerCapabilities(detection.repo);
     const issueSetup = { ...detection, ...answers };
     const docsProblem =
@@ -48,13 +47,13 @@ export function WorkStep({ run, detection }: { run: Run; detection: SetupDetecti
                         !sources.length
                             ? 'refused' in detection.itemSources
                                 ? detection.itemSources.refused
-                                : azure
+                                : onAzure(detection.repo)
                                   ? 'No teams found. Add a team in Azure DevOps, then recheck access.'
                                   : undefined
                             : undefined
                     }
                 >
-                    {azure ? (
+                    {onAzure(detection.repo) ? (
                         <OptionSelect
                             presentation="setting"
                             label="Team"

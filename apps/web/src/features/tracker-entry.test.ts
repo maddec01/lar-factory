@@ -76,8 +76,8 @@ const SCREENS: [string, GuardOptions?][] = [
             // Azure team picker and empty-teams notice are tracker-specific setup.
             excluded: [
                 /import \{ onAzure, trackerCapabilities,/g,
-                /const azure = onAzure\(detection\.repo\);/g,
-                /'No teams found\. Add a team in Azure DevOps, then recheck access\.'/g,
+                /onAzure\(detection\.repo\)\s*\?\s*'No teams found\. Add a team in Azure DevOps, then recheck access\.'/g,
+                /\{onAzure\(detection\.repo\) \? \(\s*<OptionSelect/g,
             ],
         },
     ],

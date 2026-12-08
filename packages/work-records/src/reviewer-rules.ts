@@ -13,8 +13,17 @@ interface TriggerMatch {
 
 type Policy = Extract<ReviewerTrigger, { kind: 'policy' }>['policy'];
 
-// Version 1: fixed, case-insensitive policy signals. Text includes removed and added lines only.
+// Version 3: fixed policy signals; ui.text matches closing lowercase tags, standard HTML element tags
+// not preceded by an identifier character, and DOM, accessibility, or native UI signals.
+// Text includes removed and added lines only.
 // Saved selections cite their version: change what a signal matches only under a new trigger version.
+const HTML_TAG_NAMES =
+    'a|abbr|address|area|article|aside|audio|b|base|bdi|bdo|blockquote|body|br|button|canvas|caption|cite|code|col|colgroup|data|datalist|dd|del|details|dfn|dialog|div|dl|dt|em|embed|fieldset|figcaption|figure|footer|form|h[1-6]|head|header|hgroup|hr|html|i|iframe|img|input|ins|kbd|label|legend|li|link|main|map|mark|menu|meta|meter|nav|noscript|object|ol|optgroup|option|output|p|picture|pre|progress|q|rp|rt|ruby|s|samp|script|search|section|select|slot|small|source|span|strong|style|sub|summary|sup|svg|table|tbody|td|template|textarea|tfoot|th|thead|time|title|tr|track|u|ul|var|video|wbr';
+const UI_TEXT_PATTERN = new RegExp(
+    `</[a-z][a-z0-9-]*\\s*>|(?<![\\p{ID_Continue}$])<(?i:${HTML_TAG_NAMES})(?:\\s+(?!extends\\b)|/>)|(?<![\\p{ID_Continue}$]|[\\p{ID_Continue}$]-)<(?i:${HTML_TAG_NAMES})>|className|textContent|innerHTML|aria-|SwiftUI|\\b(Text|Button|View|Composable|Widget)\\s*\\(`,
+    'u',
+);
+
 const policies: Record<Policy, { path: RegExp; text: RegExp }> = {
     security: {
         path: /auth|session|permission|secret|credential|password|token|input|validat|upload|filesystem|[/._-]fs[/._-]|shell|\.sh$|\.bash$|\.zsh$|(^|\/)\.github\/|(^|\/)ci\/|docker|jenkins|package\.json$|lock(file)?([.-]|$)|requirements|cargo\.toml$|go\.mod$|network|http|api|webhook|socket/iu,
@@ -22,7 +31,7 @@ const policies: Record<Policy, { path: RegExp; text: RegExp }> = {
     },
     ui: {
         path: /(^|\/)(web|ui|views?|screens?|components?|pages?|styles?|assets?|public|locales?|i18n)(\/|\.)|\.(tsx|jsx|vue|svelte|html?|css|scss|sass|less|svg|png|jpe?g|gif|webp|ico|storyboard|xib)$/iu,
-        text: /<[A-Za-z][\w.-]*(\s|\/?>)|className|textContent|innerHTML|aria-|SwiftUI|\b(Text|Button|View|Composable|Widget)\s*\(/u,
+        text: UI_TEXT_PATTERN,
     },
     performance: {
         path: /render|poll|quer(y|ies)|database|(^|\/)(db|cache|hot[-_]?paths?)(\/|\.)|bundle|webpack|vite\.config|rollup|\.(tsx|jsx|vue|svelte|html?|css|scss|sass|less)$|package\.json$|lock(file)?([.-]|$)/iu,

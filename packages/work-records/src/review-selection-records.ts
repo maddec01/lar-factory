@@ -1,3 +1,4 @@
+import type { ReviewSelectionEvidence } from '@lar-factory/shared/run-settings';
 import { createHash } from 'node:crypto';
 
 import { WorkRecordError, type Database } from './database.ts';
@@ -15,7 +16,7 @@ interface Selection {
     reviewers: {
         id: string;
         name?: string;
-        triggerVersion: 1 | 2;
+        triggerVersion: ReviewSelectionEvidence['triggerVersion'];
         outcome: 'matched' | 'unmatched' | 'uncertain';
         rule: string;
         evidence: string;

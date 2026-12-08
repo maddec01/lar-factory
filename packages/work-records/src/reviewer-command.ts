@@ -87,7 +87,6 @@ export async function selectReviewersCommand(args: string[]): Promise<number> {
             const scoped = verifyReturn
                 ? {
                       ...reviewer,
-                      triggerVersion: 2 as const,
                       reason: `${feedbackHead ? 'PR review feedback' : 'Verify rejection'}; delta ${base}..${head}; approver required. ${reviewer.reason}`,
                   }
                 : reviewer;
@@ -103,7 +102,7 @@ export async function selectReviewersCommand(args: string[]): Promise<number> {
             base: base!,
             head: head!,
             root,
-            triggerVersion: verifyReturn ? 2 : 1,
+            triggerVersion: 3 as const,
             ...(verifyReturn && { verifyReturn }),
             complete: diff.complete,
             reviewers,

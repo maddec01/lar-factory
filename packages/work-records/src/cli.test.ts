@@ -6,6 +6,8 @@ import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vite-plus/test';
 
 import { completeBrief } from '../test/complete-brief.ts';
+import { formatFullHelp } from './cli-help.ts';
+import { ALL_COMMANDS, main } from './cli.ts';
 import { openWorkRecords } from './work-records.ts';
 
 const CLI = join(import.meta.dirname, 'cli.ts');
@@ -22,17 +24,18 @@ afterEach(() => {
     for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-/** Runs lar-work from an empty folder, with HOME pointed at another, as a thread would with the board closed. */
-async function larWork(dataDir: string, ...args: string[]) {
+/** Runs lar-work with exact arguments in an isolated temp folder and isolated data dir. */
+async function runCli(args: string[], env: NodeJS.ProcessEnv = {}) {
     const cwd = tempDir();
+    const data = tempDir();
 
     try {
         const { stdout, stderr } = await promisify(execFile)(
             process.execPath,
-            ['--disable-warning=ExperimentalWarning', CLI, ...args, '--data-dir', dataDir],
+            ['--disable-warning=ExperimentalWarning', CLI, ...args],
             {
                 cwd,
-                env: { ...process.env, HOME: cwd },
+                env: { ...process.env, HOME: cwd, LAR_FACTORY_DATA_DIR: data, ...env },
                 // A stuck invocation must terminate before the integration test's deadline.
                 timeout: 10_000,
             },
@@ -44,6 +47,36 @@ async function larWork(dataDir: string, ...args: string[]) {
 
         return { code, stdout, stderr, record: null };
     }
+}
+
+/** Runs `main` in-process with stdout/stderr captured and an isolated data directory. */
+async function runMain(args: string[], dataDir = tempDir()) {
+    const previousDataDir = process.env.LAR_FACTORY_DATA_DIR;
+    let stdout = '';
+    let stderr = '';
+
+    process.env.LAR_FACTORY_DATA_DIR = dataDir;
+
+    try {
+        const code = await main(args, {
+            stdout: (text) => {
+                stdout += text;
+            },
+            stderr: (text) => {
+                stderr += text;
+            },
+        });
+
+        return { code, stdout, stderr };
+    } finally {
+        if (previousDataDir === undefined) delete process.env.LAR_FACTORY_DATA_DIR;
+        else process.env.LAR_FACTORY_DATA_DIR = previousDataDir;
+    }
+}
+
+/** Runs lar-work from an empty folder, with HOME pointed at another, as a thread would with the board closed. */
+async function larWork(dataDir: string, ...args: string[]) {
+    return runCli([...args, '--data-dir', dataDir]);
 }
 
 // Each run starts a Node process, about a second apiece.
@@ -252,3 +285,171 @@ it(
         }
     },
 );
+
+describe('lar-work --help', { timeout: 30_000 }, () => {
+    it('prints scoped usage for inline and delegated subcommands without dumping unrelated sections', async () => {
+        const reviewRound = await runCli(['record-review-round', '--help']);
+
+        expect(reviewRound.code).toBe(0);
+        expect(reviewRound.stderr).toBe('');
+        expect(reviewRound.stdout).toContain('Content\n');
+        expect(reviewRound.stdout).toContain('A concept holds a map;');
+        expect(reviewRound.stdout).toContain('  record-review-round <work-id>');
+        expect(reviewRound.stdout).not.toContain('  set-body <work-id>');
+        expect(reviewRound.stdout).not.toContain('Confirmed scope, local only');
+
+        const confirmScope = await runCli(['confirm-scope', '--help']);
+
+        expect(confirmScope.code).toBe(0);
+        expect(confirmScope.stderr).toBe('');
+        expect(confirmScope.stdout).toContain('Confirmed scope, local only\n');
+        expect(confirmScope.stdout).toContain('--identity person --evidence response');
+        expect(confirmScope.stdout).toContain('--source submitted-request');
+        expect(confirmScope.stdout).not.toContain('  confirmed-scope <work-id>');
+        expect(confirmScope.stdout).not.toContain('Run settings, local only');
+
+        const roleLaunch = await runMain(['role-launch', '--help']);
+
+        expect(roleLaunch.code).toBe(0);
+        expect(roleLaunch.stderr).toBe('');
+        expect(roleLaunch.stdout).toContain('Run settings, local only\n');
+        expect(roleLaunch.stdout).toContain('  role-launch <work-id>');
+        expect(roleLaunch.stdout).not.toContain('  role-finish <work-id>');
+        expect(roleLaunch.stdout).not.toContain('Confirmed scope, local only');
+
+        const setReleasePlan = await runMain(['set-release-plan', '--help']);
+
+        expect(setReleasePlan.code).toBe(0);
+        expect(setReleasePlan.stderr).toBe('');
+        expect(setReleasePlan.stdout).toContain('Parent release records, local only\n');
+        expect(setReleasePlan.stdout).toContain('  set-release-plan <work-id>');
+        expect(setReleasePlan.stdout).toContain('Group upkeep, local and deterministic (no tracker reads)\n');
+        expect(setReleasePlan.stdout).toContain('  set-release-plan <group-id>');
+        expect(setReleasePlan.stdout).not.toContain('  release-plan <work-id>');
+        expect(setReleasePlan.stdout).not.toContain('  map-history <group-id>');
+
+        const doubtPackage = await runMain(['doubt-package', '--help']);
+
+        expect(doubtPackage.code).toBe(0);
+        expect(doubtPackage.stdout).toContain('  doubt-package <work-id>');
+        expect(doubtPackage.stdout).not.toContain('Spec writes preserve prior text as Original.');
+    });
+
+    it('returns scoped help and exits 0 for every registered inline and delegated subcommand', async () => {
+        const data = tempDir();
+        const fullHelp = formatFullHelp();
+
+        for (const command of ALL_COMMANDS) {
+            const result = await runMain([command, '--help'], data);
+
+            expect(result.code, `${command} --help exit code`).toBe(0);
+            expect(result.stderr, `${command} --help stderr`).toBe('');
+            expect(result.stdout, `${command} --help contains command`).toContain(`  ${command}`);
+            expect(result.stdout.length, `${command} --help is scoped`).toBeLessThan(fullHelp.length);
+        }
+    });
+
+    it('prints full usage, handles options before subcommands, and rejects unknown or prototype commands', async () => {
+        const full = await runCli(['--help']);
+
+        expect(full.code).toBe(0);
+        expect(full.stderr).toBe('');
+        expect(full.stdout).toContain('Usage: lar-work <command> [options]');
+        expect(full.stdout).toContain('lar-work <command> --help');
+        expect(full.stdout).toContain('Confirmed scope, local only');
+        expect(full.stdout).toContain('Spec writes preserve prior text as Original.');
+        expect(full.stdout).toContain('Retention and export');
+
+        const bare = await runMain([]);
+
+        expect(bare.code).toBe(2);
+        expect(bare.stdout).toContain('Usage: lar-work <command> [options]');
+        expect(bare.stdout).toContain('Retention and export');
+
+        const unknown = await runMain(['no-such-command', '--help']);
+
+        expect(unknown.code).toBe(2);
+        expect(unknown.stdout).toBe('');
+        expect(unknown.stderr).toContain('lar-work: Unknown command "no-such-command".');
+
+        const withRepo = await runMain(['--repository', 'owner/repo', 'list', '--help']);
+
+        expect(withRepo.code).toBe(0);
+        expect(withRepo.stderr).toBe('');
+        expect(withRepo.stdout).toContain('  list [--repository R]');
+        expect(withRepo.stdout).not.toContain('owner/repo');
+
+        const inherited = await runMain(['toString']);
+
+        expect(inherited.code).toBe(2);
+        expect(inherited.stderr).toContain('lar-work: Unknown command "toString".');
+    });
+
+    it('forwards --help after -- for heavy, run-check and run-test instead of printing lar-work help', async () => {
+        const data = tempDir();
+        const records = await openWorkRecords(join(data, 'work-records.db'));
+
+        try {
+            const work = records.create({ title: 'Passthrough', repository: 'fake/app', kind: 'build' });
+
+            records.snapshotRun(work.workId, work.revision, {
+                runId: 'build-1',
+                kind: 'build',
+                skills: [],
+                packaged: {
+                    version: 'test',
+                    reviewers: { code: 'Code', security: 'Security', ui: 'UI', performance: 'Performance' },
+                },
+            });
+
+            const echoArg = join(data, 'echo-arg.mjs');
+
+            writeFileSync(echoArg, "console.log(`FORWARDED:${process.argv[2] ?? ''}`);\n");
+
+            const heavy = await runCli(['heavy', '--data-dir', data, '--', process.execPath, echoArg, '--help']);
+
+            expect(heavy.code).toBe(0);
+            expect(heavy.stdout.trim()).toBe('FORWARDED:--help');
+            expect(heavy.stdout).not.toContain('Heavy commands, needing no work ID or board');
+
+            const runCheck = await runCli([
+                'run-check',
+                work.workId,
+                '--role',
+                'implementer',
+                '--data-dir',
+                data,
+                '--',
+                process.execPath,
+                echoArg,
+                '--help',
+            ]);
+
+            expect(runCheck.code).toBe(0);
+            expect(runCheck.stdout.trim()).toBe('FORWARDED:--help');
+            expect(runCheck.stdout).not.toContain('Validation records, local only');
+
+            const runTest = await runCli(
+                [
+                    'run-test',
+                    work.workId,
+                    '--role',
+                    'implementer',
+                    '--data-dir',
+                    data,
+                    '--',
+                    process.execPath,
+                    echoArg,
+                    '--help',
+                ],
+                { LAR_FACTORY_RUN_ID: 'build-1' },
+            );
+
+            expect(runTest.code).toBe(0);
+            expect(runTest.stdout.trim()).toBe('FORWARDED:--help');
+            expect(runTest.stdout).not.toContain('Frozen build test runtime');
+        } finally {
+            records.close();
+        }
+    });
+});

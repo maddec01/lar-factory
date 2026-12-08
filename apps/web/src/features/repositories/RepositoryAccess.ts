@@ -1,7 +1,6 @@
 // A repository's access operations as named rows and explanations, using its tracker's words for issues and labels.
 
 import {
-    onAzure,
     REPOSITORY_OPERATIONS,
     trackerCapabilities,
     type RepositoryOperation,
@@ -11,18 +10,18 @@ import {
 import type { AccessRow } from './AccessList';
 
 export function operationNames(repo: string): Record<RepositoryOperation, string> {
-    const azure = onAzure(repo);
-    const labels = trackerCapabilities(repo).heading.toLowerCase();
+    const tracker = trackerCapabilities(repo);
+    const labels = tracker.heading.toLowerCase();
 
     return {
         'push-branch': 'Push branches',
         'open-pr': 'Open PRs',
-        'edit-ticket': azure ? 'Edit work items' : 'Edit issues',
-        'publish-ticket': azure ? 'Create work items' : 'Create issues',
+        'edit-ticket': `Edit ${tracker.tickets}`,
+        'publish-ticket': `Create ${tracker.tickets}`,
         'tag-ticket': `Set ${labels}`,
         'manage-labels': `Manage ${labels}`,
         'comment-ticket': 'Post comments',
-        'type-ticket': azure ? 'Set work item types' : 'Set issue types',
+        'type-ticket': `Set ${tracker.ticket} types`,
         'relate-ticket': 'Set relationships',
     };
 }

@@ -17,6 +17,8 @@ export interface TrackerCapabilities {
     icon: TrackerIcon;
     /** What the tracker calls a ticket, in a sentence: "issue". */
     ticket: string;
+    /** What the tracker calls tickets, in a sentence: "issues". */
+    tickets: string;
     /** The ticket word with its article: "an issue". */
     aTicket: string;
     /** The tracker's name after the preposition a sentence uses for a ticket kept there: "on GitHub". */
@@ -102,6 +104,7 @@ const GITHUB: TrackerCapabilities = {
     name: 'GitHub',
     icon: 'github',
     ticket: 'issue',
+    tickets: 'issues',
     aTicket: 'an issue',
     place: 'on GitHub',
     close: {
@@ -128,6 +131,7 @@ const AZURE_DEVOPS: TrackerCapabilities = {
     name: 'Azure DevOps',
     icon: 'azure',
     ticket: 'work item',
+    tickets: 'work items',
     aTicket: 'a work item',
     place: 'in Azure DevOps',
     close: {

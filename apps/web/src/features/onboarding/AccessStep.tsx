@@ -9,12 +9,13 @@ import { SetupStep } from '@/ui/board';
 
 export function AccessStep({ detection }: { run: Run; detection: SetupDetection }) {
     const detect = useWizardStore((s) => s.detect);
-    const labels = trackerCapabilities(detection.repo).heading.toLowerCase();
+    const tracker = trackerCapabilities(detection.repo);
+    const labels = tracker.heading.toLowerCase();
     const names = operationNames(detection.repo);
     const shown = ['manage-labels', 'push-branch', 'open-pr'] as const;
     const rows: AccessRow[] = [
         {
-            name: detection.provider === 'GitHub' ? 'Read issues' : 'Read work items',
+            name: `Read ${tracker.tickets}`,
             access: 'found' in detection.itemSources && detection.itemSources.found.length > 0 ? 'allowed' : 'refused',
         },
         ...shown.map((operation) => ({ name: names[operation], access: detection.access[operation], operation })),
@@ -41,8 +42,8 @@ export function AccessStep({ detection }: { run: Run; detection: SetupDetection 
             )}
             {buildsShort && (
                 <Text variant="caption" tone="muted">
-                    Builds and docs need permission to push branches and open PRs. You can shape issues while access is
-                    unavailable.
+                    Builds and docs need permission to push branches and open PRs. You can shape {tracker.tickets} while
+                    access is unavailable.
                     {detection.provider === 'GitHub' && unverified && (
                         <>
                             {' '}

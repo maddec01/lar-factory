@@ -1,7 +1,7 @@
 // A Project's editable settings, tracker vocabulary, labels and access. A choice or a switch applies at once; typed text
 // is a draft that Settings' footer saves (or Enter), and leaving with one unsaved asks first.
 
-import { onAzure, writeAccessProblem, type RepositorySetup } from '@lar-factory/shared';
+import { onAzure, trackerCapabilities, writeAccessProblem, type RepositorySetup } from '@lar-factory/shared';
 import {
     Alert,
     Button,
@@ -26,6 +26,7 @@ import { buttonKind, RetryAction } from '@/ui/board';
 
 export function ProjectPage({ setup }: { setup: RepositorySetup }) {
     const { repo } = setup;
+    const tracker = trackerCapabilities(repo);
     const {
         drafts: allDrafts,
         fieldErrors,
@@ -120,7 +121,7 @@ export function ProjectPage({ setup }: { setup: RepositorySetup }) {
                             </>
                         ) : (
                             <Text variant="caption" tone="muted">
-                                This repository’s GitHub issues.
+                                This repository’s {tracker.name} {tracker.tickets}.
                             </Text>
                         )}
                     </FieldRow>

@@ -2,6 +2,7 @@
 import {
     sameRepo,
     shownRepo,
+    trackerCapabilities,
     type Detected,
     type DomainDocLocation,
     type OnboardingChoices,
@@ -34,13 +35,15 @@ export interface Option<T> {
     cost: string;
 }
 export function sourceOptions(detection: SetupDetection): Option<RepositoryItemSource>[] {
+    const tracker = trackerCapabilities(detection.repo);
+
     return (found(detection.itemSources) ?? []).map((source) => ({
         id: source.kind === 'issues' ? 'issues' : source.team,
         value: source,
-        title: source.kind === 'issues' ? 'GitHub issues' : source.team,
+        title: source.kind === 'issues' ? `${tracker.name} ${tracker.tickets}` : source.team,
         cost:
             source.kind === 'issues'
-                ? 'Open issues appear on the List.'
+                ? `Open ${tracker.tickets} appear on the List.`
                 : 'Backlog and current sprint, with each item once.',
     }));
 }

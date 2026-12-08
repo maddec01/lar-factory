@@ -1,6 +1,6 @@
 // Spawned board fixtures supply project observations at the discovery seam, record launches at the launch seam,
 // and answer conditional GitHub REST reads offline from FAKE_GH_STATE.
-import { readFileSync } from 'node:fs';
+import { appendFileSync, readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 
 const realFetch = globalThis.fetch;
@@ -13,6 +13,8 @@ globalThis.fetch = async (input, init) => {
     const stateFile = process.env.FAKE_GH_STATE;
 
     if (!stateFile) throw new Error(`Offline test blocked GitHub API request to ${url}`);
+
+    appendFileSync(stateFile + '.http', JSON.stringify(['http-get', url]) + '\n');
 
     const options = JSON.parse(readFileSync(stateFile, 'utf8')) as { changes?: unknown[] };
 

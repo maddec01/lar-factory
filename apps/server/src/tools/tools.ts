@@ -213,6 +213,26 @@ export interface GhProbe {
 }
 
 const LOGGED_OUT = /not logged in|gh auth login/i;
+const GH_ACCOUNT = /logged in to github\.com\s+(?:account|as)\s+([^\s()]+)/i;
+const ghAuthListeners = new Set<() => void>();
+let lastGhAuthState: string | null | undefined;
+
+/** Subscribes to local `gh` logout or account-switch transitions observed by `probeGh`. */
+export function onGhAuthChange(listener: () => void): () => void {
+    ghAuthListeners.add(listener);
+
+    return () => {
+        ghAuthListeners.delete(listener);
+    };
+}
+
+function recordGhAuthState(next: string | null): void {
+    if (lastGhAuthState !== undefined && lastGhAuthState !== next) {
+        for (const listener of ghAuthListeners) listener();
+    }
+
+    lastGhAuthState = next;
+}
 
 /** Whether `version` is older than GH_FLOOR; false when it isn't a version number. */
 function olderThanFloor(version: string | undefined): boolean {
@@ -268,9 +288,17 @@ export async function probeGh(): Promise<GhProbe> {
     const status = await run(['auth', 'status']);
 
     // Older gh prints the status to stderr.
-    if (status.code === 0) return { check: loggedInCheck(version) };
+    if (status.code === 0) {
+        const account = GH_ACCOUNT.exec(status.stdout || status.stderr)?.[1]?.toLowerCase() ?? 'authenticated';
+
+        recordGhAuthState(account);
+
+        return { check: loggedInCheck(version) };
+    }
 
     if (typeof status.code === 'number' && LOGGED_OUT.test(status.stderr || status.stdout)) {
+        recordGhAuthState(null);
+
         return { check: { result: 'logged-out', ...(version && { version }), fix: 'gh auth login' } };
     }
 

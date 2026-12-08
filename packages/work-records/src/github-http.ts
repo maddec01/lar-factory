@@ -4,8 +4,11 @@ import { providerCommand } from '@lar-factory/shared/provider-command';
 const GITHUB_API_ORIGIN = 'https://api.github.com';
 const GITHUB_API_VERSION = '2022-11-28';
 const DEFAULT_TIMEOUT_MS = 30_000;
+const MAX_SAME_ORIGIN_REDIRECTS = 3;
 const USER_AGENT = 'lar-factory';
 const RATE_LIMIT_TEXT = /rate limit|too many requests|abuse detection/i;
+/** Visible ASCII only; rejects whitespace and control characters that could inject headers or leak in Fetch errors. */
+const VALID_TOKEN = /^[\x21-\x7e]+$/;
 
 /** A REST answer and the ETag to ask for it again with. */
 export interface Tagged<T> {
@@ -16,10 +19,12 @@ export interface Tagged<T> {
 export interface GitHubHttpClient {
     /**
      * Reads JSON at a GitHub REST path, or null on HTTP 304 when unchanged since `etag`.
-     * Resolves a token from GH_TOKEN, GITHUB_TOKEN, or one `gh auth token` call, caching it in memory.
+     * Resolves a token from GH_TOKEN, GITHUB_TOKEN, or one `gh auth token --hostname github.com` call, caching it in memory.
      * On HTTP 401, invalidates the cached token, reloads once, and retries once.
      */
     getIfChanged<T>(path: string, etag?: string): Promise<Tagged<T> | null>;
+    /** Clears any cached in-memory token, e.g. after local `gh` logout or account switch. */
+    clearCache(): void;
 }
 
 export interface GitHubHttpClientOptions {
@@ -37,6 +42,20 @@ function githubApiUrl(path: string): string {
     if (url.origin !== GITHUB_API_ORIGIN) throw new Error(`Unsupported GitHub API path: ${path}`);
 
     return url.href;
+}
+
+function validateToken(raw: string): string {
+    const token = raw.trim();
+
+    if (!token) throw new Error('GitHub token is empty.');
+
+    if (!VALID_TOKEN.test(token)) throw new Error('GitHub token contains invalid characters.');
+
+    return token;
+}
+
+function isRedirect(status: number): boolean {
+    return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
 }
 
 async function responseErrorDetail(response: Response): Promise<string> {
@@ -65,7 +84,7 @@ async function responseErrorDetail(response: Response): Promise<string> {
 }
 
 async function defaultReadGhToken(): Promise<string> {
-    return providerCommand('gh', ['auth', 'token']);
+    return providerCommand('gh', ['auth', 'token', '--hostname', 'github.com']);
 }
 
 export function createGitHubHttpClient(options: GitHubHttpClientOptions = {}): GitHubHttpClient {
@@ -81,20 +100,27 @@ export function createGitHubHttpClient(options: GitHubHttpClientOptions = {}): G
     let cachedGhPath: string | undefined;
     let pendingToken: Promise<string> | null = null;
 
-    const loadToken = (): Promise<string> => {
-        const fromEnv = env.GH_TOKEN?.trim() || env.GITHUB_TOKEN?.trim() || '';
+    const clearCache = () => {
+        cachedToken = null;
+        cachedSource = null;
+        cachedGhPath = undefined;
+    };
 
-        if (fromEnv) {
-            cachedToken = fromEnv;
+    const loadToken = (): Promise<string> => {
+        const rawEnv = env.GH_TOKEN || env.GITHUB_TOKEN;
+
+        if (rawEnv !== undefined && rawEnv.trim() !== '') {
+            const token = validateToken(rawEnv);
+
+            cachedToken = token;
             cachedSource = 'env';
             cachedGhPath = env.GH_PATH;
 
-            return Promise.resolve(fromEnv);
+            return Promise.resolve(token);
         }
 
         if (cachedSource === 'env' || (usesDefaultGhToken && cachedSource === 'gh' && cachedGhPath !== env.GH_PATH)) {
-            cachedToken = null;
-            cachedSource = null;
+            clearCache();
         }
 
         if (cachedToken !== null) return Promise.resolve(cachedToken);
@@ -105,9 +131,7 @@ export function createGitHubHttpClient(options: GitHubHttpClientOptions = {}): G
 
         pendingToken = readGhToken()
             .then((raw) => {
-                const token = raw.trim();
-
-                if (!token) throw new Error('gh auth token returned an empty token.');
+                const token = validateToken(raw);
 
                 cachedToken = token;
                 cachedSource = 'gh';
@@ -122,7 +146,12 @@ export function createGitHubHttpClient(options: GitHubHttpClientOptions = {}): G
         return pendingToken;
     };
 
-    const request = async (url: string, etag: string | undefined, token: string): Promise<Response> => {
+    const request = async (
+        initialUrl: string,
+        path: string,
+        etag: string | undefined,
+        token: string,
+    ): Promise<Response> => {
         const headers: Record<string, string> = {
             Accept: 'application/vnd.github+json',
             'X-GitHub-Api-Version': GITHUB_API_VERSION,
@@ -130,27 +159,50 @@ export function createGitHubHttpClient(options: GitHubHttpClientOptions = {}): G
             'User-Agent': USER_AGENT,
             ...(etag ? { 'If-None-Match': etag } : {}),
         };
+        let currentUrl = initialUrl;
 
-        return fetchFn(url, {
-            method: 'GET',
-            headers,
-            signal: AbortSignal.timeout(timeoutMs),
-        });
+        for (let redirects = 0; ; redirects++) {
+            const response = await fetchFn(currentUrl, {
+                method: 'GET',
+                headers,
+                redirect: 'manual',
+                signal: AbortSignal.timeout(timeoutMs),
+            });
+
+            if (!isRedirect(response.status)) return response;
+
+            await response.body?.cancel().catch(() => {});
+
+            const location = response.headers.get('location');
+
+            if (!location) throw new Error(`GitHub API GET ${path} failed: HTTP ${response.status}: missing redirect`);
+
+            const nextUrl = new URL(location, currentUrl);
+
+            if (nextUrl.origin !== GITHUB_API_ORIGIN)
+                throw new Error(`GitHub API GET ${path} failed: HTTP ${response.status}: blocked off-origin redirect`);
+
+            if (redirects >= MAX_SAME_ORIGIN_REDIRECTS)
+                throw new Error(`GitHub API GET ${path} failed: HTTP ${response.status}: too many redirects`);
+
+            currentUrl = nextUrl.href;
+        }
     };
 
     return {
+        clearCache,
         async getIfChanged<T>(path: string, etag?: string): Promise<Tagged<T> | null> {
             const url = githubApiUrl(path);
             let token = await loadToken();
-            let response = await request(url, etag, token);
+            let response = await request(url, path, etag, token);
 
             if (response.status === 401) {
                 await response.body?.cancel().catch(() => {});
 
-                if (cachedToken === token) cachedToken = null;
+                if (cachedToken === token) clearCache();
 
                 token = await loadToken();
-                response = await request(url, etag, token);
+                response = await request(url, path, etag, token);
             }
 
             if (response.status === 304) {

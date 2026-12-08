@@ -90,8 +90,15 @@ const repoFromUrl = (url: string, setups: readonly RepositorySetup[], hint?: str
 
 const githubCommentPages = new Map<string, { etag?: string; comments: { body: string }[] }>();
 
+/** Clears cached GitHub comment-page ETags and bodies, e.g. after local `gh` auth changes. */
+export function clearGithubCommentCache(): void {
+    githubCommentPages.clear();
+}
+
 /** Local CLI login transport, with Azure safety enforced in providerCommand before execution. */
-export function structureProvider(options?: { httpClient?: GitHubHttpClient }): StructureProvider {
+export function structureProvider(options?: {
+    httpClient?: Pick<GitHubHttpClient, 'getIfChanged'>;
+}): StructureProvider {
     const httpClient = options?.httpClient ?? defaultGitHubHttpClient;
     const github = async (path: string, method = 'GET', body?: unknown) =>
         JSON.parse(

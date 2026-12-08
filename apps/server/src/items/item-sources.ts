@@ -86,7 +86,7 @@ export const ACTIVE_READ_MS = 15_000;
 
 const IDLE_READ_MS = 5 * 60_000;
 /** How often each source checks for changes made elsewhere, as on github.com: a check that finds none costs no quota. */
-const PROBE_MS = 5_000;
+const PROBE_MS = Number(process.env.BOARD_PROBE_MS) || 5_000;
 /** How long a source waits after a failed change check, which costs quota, unlike a 304. */
 const PROBE_RETRY_MS = 60_000;
 /** The shortest gap between two reads of one source, however often status.sh or the board asks for one. */

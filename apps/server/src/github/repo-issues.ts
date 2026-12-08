@@ -7,6 +7,7 @@ import {
     fetchIssues,
     fetchRepoIssues,
     getIfChanged,
+    githubAuthGeneration,
     type GitHubHttpClient,
     findIssues,
     observeIssue,
@@ -26,6 +27,7 @@ export function repoIssues(
     let readOnce = false;
     // The last change check's ETag, so the next one is a free 304 while nothing changed.
     let etag: string | undefined;
+    let etagGeneration = githubAuthGeneration();
 
     return {
         async read() {
@@ -39,6 +41,13 @@ export function repoIssues(
         // Labels, closes and sub-issues each move an issue's updated_at, and pushes a PR's, so the check sees every edit to an item.
         seesEdits: true,
         async changes(since) {
+            const generation = githubAuthGeneration();
+
+            if (etagGeneration !== generation) {
+                etag = undefined;
+                etagGeneration = generation;
+            }
+
             const answer = await getIfChanged<{ html_url: string; updated_at: string; closed_at: string | null }[]>(
                 `repos/${repo}/issues?state=all&sort=updated&direction=desc&per_page=${CHANGES_PAGE}`,
                 etag,

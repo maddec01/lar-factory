@@ -252,7 +252,7 @@ test('only a recorded agent reply on the specific inline comment counts as handl
     expect(result.events.map((e) => e.id)).toEqual(['inline:5', 'inline:7']);
 });
 
-test('PR loop routes GraphQL reads through the in-process HTTP client and pins github.com on companion gh REST calls under conflicting GH_HOST', async () => {
+test('PR loop routes GraphQL and paginated REST reads through the in-process HTTP client with zero gh api calls under conflicting GH_HOST', async () => {
     const f = fixture();
     const ghCalls: string[][] = [];
 
@@ -267,28 +267,6 @@ test('PR loop routes GraphQL reads through the in-process HTTP client and pins g
             return { code: 0, stdout: 'loop-token\n', stderr: '', detail: '' };
         }
 
-        if (args[0] === 'api') {
-            expect(args[1]).toBe('--hostname');
-            expect(args[2]).toBe('github.com');
-            expect(args).not.toContain('graphql');
-
-            const path = args.find((a) => a.startsWith('repos/')) ?? '';
-
-            if (path.includes('/permission')) {
-                return {
-                    code: 0,
-                    stdout: JSON.stringify({ permission: path.includes('outsider') ? 'read' : 'write' }),
-                    stderr: '',
-                    detail: '',
-                };
-            }
-
-            if (path.includes('/issues/4/comments?'))
-                return { code: 0, stdout: JSON.stringify([f.data.comments]), stderr: '', detail: '' };
-
-            return { code: 0, stdout: '[[]]', stderr: '', detail: '' };
-        }
-
         throw new Error(`Unexpected gh args: ${args.join(' ')}`);
     });
 
@@ -299,43 +277,93 @@ test('PR loop routes GraphQL reads through the in-process HTTP client and pins g
     vi.stubEnv('GITHUB_TOKEN', '');
 
     const graphqlQueries: string[] = [];
+    const restUrls: string[] = [];
 
     vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
         const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
 
-        expect(url).toBe('https://api.github.com/graphql');
         expect(((init?.headers ?? {}) as Record<string, string>).Authorization).toBe('Bearer loop-token');
 
-        const payload = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as { query: string };
+        if (url === 'https://api.github.com/graphql') {
+            const payload = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as { query: string };
 
-        graphqlQueries.push(payload.query);
+            graphqlQueries.push(payload.query);
 
-        if (payload.query.includes('reviewThreads')) {
-            return new Response(
-                JSON.stringify({
-                    data: {
-                        repository: {
-                            pullRequest: {
-                                reviewThreads: { nodes: [], pageInfo: { hasNextPage: false, endCursor: '' } },
+            if (payload.query.includes('reviewThreads')) {
+                return new Response(
+                    JSON.stringify({
+                        data: {
+                            repository: {
+                                pullRequest: {
+                                    reviewThreads: { nodes: [], pageInfo: { hasNextPage: false, endCursor: '' } },
+                                },
                             },
                         },
-                    },
-                }),
-                { status: 200 },
-            );
+                    }),
+                    { status: 200 },
+                );
+            }
+
+            return new Response(JSON.stringify({ data: { repository: { pullRequest: f.evidence } } }), { status: 200 });
         }
 
-        return new Response(JSON.stringify({ data: { repository: { pullRequest: f.evidence } } }), { status: 200 });
+        restUrls.push(url);
+
+        if (url.includes('/collaborators/')) {
+            return new Response(JSON.stringify({ permission: url.includes('outsider') ? 'read' : 'write' }), {
+                status: 200,
+            });
+        }
+
+        if (url === 'https://api.github.com/repos/o/r/issues/4/comments?per_page=100') {
+            return new Response(JSON.stringify(f.data.comments.slice(0, 1)), {
+                status: 200,
+                headers: {
+                    link: '<https://api.github.com/repos/o/r/issues/4/comments?per_page=100&page=2>; rel="next"',
+                },
+            });
+        }
+
+        if (url === 'https://api.github.com/repos/o/r/issues/4/comments?per_page=100&page=2') {
+            return new Response(JSON.stringify(f.data.comments.slice(1)), { status: 200 });
+        }
+
+        return new Response('[]', { status: 200 });
     });
 
     const result = await readGithubPrLoop('o/r', 4, pr, saved());
 
     expect(result.required).toBe('green');
+    expect(result.events.map((e) => e.id)).toEqual(['comment:1']);
     expect(graphqlQueries.length).toBeGreaterThanOrEqual(3);
+    expect(restUrls).toContain('https://api.github.com/repos/o/r/issues/4/comments?per_page=100');
+    expect(restUrls).toContain('https://api.github.com/repos/o/r/issues/4/comments?per_page=100&page=2');
+    expect(restUrls).toContain('https://api.github.com/repos/o/r/collaborators/human/permission');
+    expect(restUrls).toContain('https://api.github.com/repos/o/r/collaborators/outsider/permission');
+    expect(restUrls).toContain('https://api.github.com/repos/o/r/rules/branches/main?per_page=100');
+    expect(ghCalls).toEqual([['auth', 'token', '--hostname', 'github.com']]);
 
-    const apiCalls = ghCalls.filter((args) => args[0] === 'api');
-
-    expect(apiCalls.length).toBeGreaterThanOrEqual(4);
-    expect(apiCalls.every((args) => args[1] === '--hostname' && args[2] === 'github.com')).toBe(true);
-    expect(apiCalls.filter((args) => args.includes('graphql'))).toEqual([]);
+    await expect(
+        readGithubPrLoop('o/r', 4, pr, saved(), undefined, {
+            httpClient: {
+                graphql: async <T>(text: string) =>
+                    (text.includes('reviewThreads')
+                        ? {
+                              data: {
+                                  repository: {
+                                      pullRequest: {
+                                          reviewThreads: { nodes: [], pageInfo: { hasNextPage: false, endCursor: '' } },
+                                      },
+                                  },
+                              },
+                          }
+                        : { data: { repository: { pullRequest: f.evidence } } }) as T,
+                getPages: async <T>(path: string) =>
+                    (path.includes('/issues/4/comments') ? [f.data.comments] : [[]]) as unknown as T[],
+                get: async () => {
+                    throw new Error('GitHub API GET permission failed: HTTP 500');
+                },
+            },
+        }),
+    ).rejects.toThrow('PR author permissions unavailable.');
 });

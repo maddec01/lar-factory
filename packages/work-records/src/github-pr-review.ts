@@ -1,12 +1,8 @@
 import type { LinkedPr } from '@lar-factory/shared';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 
 import { getDefaultGitHubHttpClient, type GitHubHttpClient } from './github-http.ts';
 import type { PrLoopState } from './pr-loop.ts';
 
-const exec = promisify(execFile);
-const gh = async (args: string[]) => (await exec('gh', args, { timeout: 30_000, maxBuffer: 16 * 1024 * 1024 })).stdout;
 const ghGraphql = async <T>(
     query: string,
     vars: Record<string, string | number | null>,
@@ -21,7 +17,7 @@ const ghGraphql = async <T>(
 };
 
 export interface ReadGithubPrLoopOptions {
-    httpClient?: Pick<GitHubHttpClient, 'graphql'>;
+    httpClient?: Pick<GitHubHttpClient, 'get' | 'getPages' | 'graphql'>;
 }
 
 export interface PrEvent {
@@ -107,13 +103,27 @@ export async function readGithubPrLoop(
     run?: (args: string[]) => Promise<string>,
     options?: ReadGithubPrLoopOptions,
 ): Promise<PrLoopRead> {
-    const restRun = run ?? gh;
     const graphql = <T>(text: string, vars: Record<string, string | number | null>): Promise<T> => {
         if (options?.httpClient) return options.httpClient.graphql<T>(text, vars);
 
         if (run) return ghGraphql<T>(text, vars, run);
 
         return getDefaultGitHubHttpClient().graphql<T>(text, vars);
+    };
+    const restGet = async <T>(path: string): Promise<T> => {
+        if (options?.httpClient) return options.httpClient.get<T>(path);
+
+        if (run) return JSON.parse(await run(['api', '--hostname', 'github.com', path])) as T;
+
+        return getDefaultGitHubHttpClient().get<T>(path);
+    };
+    const restGetPages = async <T>(path: string): Promise<T[]> => {
+        if (options?.httpClient) return options.httpClient.getPages<T>(path);
+
+        if (run)
+            return JSON.parse(await run(['api', '--hostname', 'github.com', '--paginate', '--slurp', path])) as T[];
+
+        return getDefaultGitHubHttpClient().getPages<T>(path);
     };
     const [owner, name] = repo.split('/');
     const read = async (cursor: string | null = null) => {
@@ -130,9 +140,7 @@ export async function readGithubPrLoop(
         return result.data.repository.pullRequest;
     };
     const pages = async (path: string): Promise<Comment[]> => {
-        const result: unknown = JSON.parse(
-            await restRun(['api', '--hostname', 'github.com', '--paginate', '--slurp', `${path}?per_page=100`]),
-        );
+        const result: unknown = await restGetPages<unknown>(`${path}?per_page=100`);
 
         if (!Array.isArray(result) || result.some((page) => !Array.isArray(page)))
             throw new Error('PR feedback unavailable.');
@@ -291,16 +299,11 @@ export async function readGithubPrLoop(
 
             if (!permissions.has(user.login)) {
                 try {
-                    const permission = JSON.parse(
-                        await restRun([
-                            'api',
-                            '--hostname',
-                            'github.com',
-                            `repos/${repo}/collaborators/${encodeURIComponent(user.login)}/permission`,
-                        ]),
+                    const permission = await restGet<{ permission?: string }>(
+                        `repos/${repo}/collaborators/${encodeURIComponent(user.login)}/permission`,
                     );
 
-                    permissions.set(user.login, ['write', 'maintain', 'admin'].includes(permission.permission));
+                    permissions.set(user.login, ['write', 'maintain', 'admin'].includes(permission.permission ?? ''));
                 } catch {
                     throw new Error('PR author permissions unavailable.');
                 }
@@ -329,16 +332,9 @@ export async function readGithubPrLoop(
     const failures: string[] = [];
 
     try {
-        const rules: { type: string; parameters?: { required_status_checks?: { context: string }[] } }[][] = JSON.parse(
-            await restRun([
-                'api',
-                '--hostname',
-                'github.com',
-                '--paginate',
-                '--slurp',
-                `repos/${repo}/rules/branches/${encodeURIComponent(first.baseRefName)}?per_page=100`,
-            ]),
-        );
+        const rules = await restGetPages<
+            { type: string; parameters?: { required_status_checks?: { context: string }[] } }[]
+        >(`repos/${repo}/rules/branches/${encodeURIComponent(first.baseRefName)}?per_page=100`);
 
         if (!Array.isArray(rules) || rules.some((r) => !Array.isArray(r)) || first.baseRef === undefined)
             throw new Error('Unknown rules');

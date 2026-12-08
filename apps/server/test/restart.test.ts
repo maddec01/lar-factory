@@ -6,6 +6,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { test, type TestContext } from 'vite-plus/test';
 
 import { checkouts } from './repo-support.ts';
@@ -60,12 +61,23 @@ test(
     { timeout: 20_000 },
     async (t) => {
         const board = await machine(t)({}, true);
+        const records = await openWorkRecords(workRecordsPath(board.dataDir));
+        let settledAt = '';
+
+        try {
+            while (!records.observations(board.id(12)).some((o) => o.of === 'ticket')) await sleep(20);
+
+            settledAt = records.read(board.id(12)).updatedAt;
+        } finally {
+            records.close();
+        }
+
         const before = await until(
             board,
             (data) =>
                 data.fetchedAt !== null &&
                 data.firstRead.settled &&
-                data.items.some((item) => item.id === board.id(12)),
+                data.items.some((item) => item.id === board.id(12) && item.updatedAt === settledAt),
         );
         // Simulate a newer lar-work process after this server has opened the database. No live user data is involved.
         const external = new DatabaseSync(workRecordsPath(board.dataDir));

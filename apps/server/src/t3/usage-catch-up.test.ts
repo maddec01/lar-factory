@@ -1,6 +1,6 @@
 import type { ItemStats } from '@lar-factory/shared';
 import assert from 'node:assert/strict';
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { beforeEach, test, vi } from 'vite-plus/test';
 
@@ -9,6 +9,7 @@ import {
     protocolThreadReads as fixtureReads,
 } from '../../test/execution-observations.ts';
 import { assistant, claudeHome, statsDb, tempDir } from '../../test/stats-db.ts';
+import type { StatsSources } from '../stats/item-stats.ts';
 import * as transcripts from '../stats/transcript-usage.ts';
 import * as execution from './item-execution.ts';
 import type { StatsRead } from './t3-reads.ts';
@@ -59,7 +60,7 @@ function catchUp(
         lines: [] as string[],
         caughtUp: 0,
     };
-    const sources = { db, home, settings: join(home, 'settings.json'), rates: join(home, 'rates.json') };
+    const sources: StatsSources = { db, home, settings: join(home, 'settings.json'), rates: join(home, 'rates.json') };
 
     return {
         state,
@@ -224,4 +225,104 @@ test('an urgent read stays owed until it publishes, and a dropped one until its 
         'the read that publishes pays what was owed, so its own PR write may run',
     );
     assert.equal(usage.owed(), false);
+});
+
+test('local provider stats and item timing publish immediately while a Cursor remote fetch is pending, and Cursor stats publish once refresh resolves', async (t) => {
+    const stateDir = tempDir(t, 'lar-cursor-nonblocking-state-');
+    const cacheDir = tempDir(t, 'lar-cursor-nonblocking-cache-');
+    const settingsPath = join(stateDir, 'settings.json');
+    const now = Date.now();
+    const token = [
+        Buffer.from(JSON.stringify({ alg: 'HS256' })).toString('base64url'),
+        Buffer.from(
+            JSON.stringify({ sub: 'cursor-nonblocking-acct', exp: Math.floor((now + 600_000) / 1000) }),
+        ).toString('base64url'),
+        'sig',
+    ].join('.');
+
+    writeFileSync(
+        settingsPath,
+        JSON.stringify({
+            providerInstances: {
+                cursor: {
+                    driver: 'cursor',
+                    environment: [{ name: 'CURSOR_API_KEY', value: 'pending-cursor-key' }],
+                },
+            },
+        }),
+    );
+
+    let releaseCursorFetch!: () => void;
+    const cursorFetchGate = new Promise<void>((resolve) => {
+        releaseCursorFetch = resolve;
+    });
+    let fetchStarted = false;
+    const cursorFetch: typeof fetch = async (input) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+
+        if (url.endsWith('/auth/exchange_user_api_key')) {
+            fetchStarted = true;
+            await cursorFetchGate;
+
+            return new Response(JSON.stringify({ accessToken: token }), { status: 200 });
+        }
+
+        if (url.endsWith('/GetTeams')) return new Response(JSON.stringify({ teams: [] }), { status: 200 });
+
+        if (url.endsWith('/GetMe')) return new Response(JSON.stringify({ userId: 1 }), { status: 200 });
+
+        if (url.endsWith('/GetFilteredUsageEvents')) {
+            return new Response(
+                JSON.stringify({
+                    totalUsageEventsCount: 1,
+                    usageEventsDisplay: [
+                        {
+                            timestamp: String(now - 5_000),
+                            model: 'cursor-claude-sonnet-4-5',
+                            conversationId: 'conv-pending',
+                            tokenUsage: { inputTokens: 300, outputTokens: 100, totalCents: 10 },
+                        },
+                    ],
+                }),
+                { status: 200 },
+            );
+        }
+
+        return new Response('not found', { status: 404 });
+    };
+
+    const cursorThread = {
+        id: 'a',
+        sessions: [
+            { driver: 'claudeAgent', instance: 'claudeAgent', session: 'session-a' },
+            { driver: 'cursor', instance: 'cursor', session: 'conv-pending' },
+        ],
+        turns: [{ ...turn, id: 'turn-a' }],
+    };
+    const { catchUp: usage, state, sources } = catchUp(t, [cursorThread], ['a']);
+
+    sources.settings = settingsPath;
+    sources.cursorCacheDir = cacheDir;
+    sources.cursorFetch = cursorFetch;
+    state.settled = true;
+
+    // Must complete and publish local Claude stats + item timing immediately while Cursor HTTP is still pending.
+    await usage.advance();
+    assert.equal(fetchStarted, true, 'Cursor refresh started in the background');
+    assert.equal(state.published.length, 1);
+
+    const firstStats = state.published[0]!.stats(['a']) as ItemStats;
+
+    assert.equal(firstStats.tokens, 7, 'local Claude tokens published immediately');
+    assert.equal(firstStats.agentMs, 10 * 60_000, 'item timing published immediately');
+    assert.equal(firstStats.wallMs, 10 * 60_000);
+
+    // Once the pending Cursor HTTP fetch resolves, catch-up refreshes and publishes Cursor tokens automatically.
+    releaseCursorFetch();
+    await until(() => state.published.length >= 2);
+
+    const updatedStats = state.published.at(-1)!.stats(['a']) as ItemStats;
+
+    assert.equal(updatedStats.tokens, 7 + 400, 'Cursor tokens appear once background refresh resolves');
+    assert.equal(updatedStats.agentMs, 10 * 60_000);
 });

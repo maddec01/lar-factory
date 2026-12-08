@@ -103,6 +103,20 @@ export function createUsageCatchUp({
     /** The last stats read here couldn't read T3. Nothing more will arrive until it can, so it holds up nothing. */
     let unreadable = false;
 
+    const requestCursorRefresh = () => {
+        wanted = true;
+        urgent = true;
+        quietUntil = 0;
+
+        if (warming) {
+            followUp = true;
+
+            return;
+        }
+
+        void nextTurn().then(() => loopTrace.span('usage catch-up', () => advance()));
+    };
+
     const unread = ({ reads }: ThreadReads) => [...reads.values()].some((read) => read === 'never');
     const unwarmed = ({ reads, observed }: ThreadReads) =>
         [...reads].some(([id, read]) => read !== 'never' && warmed.get(id) !== observed.has(id));
@@ -129,7 +143,21 @@ export function createUsageCatchUp({
         const trace = newTrace();
 
         try {
-            const reads = await readT3Stats(sources, { now: Date.now(), threadIds: ids, items: itemThreads(), trace });
+            const reads = await readT3Stats(
+                {
+                    ...sources,
+                    onCursorRefresh: () => {
+                        sources.onCursorRefresh?.();
+                        requestCursorRefresh();
+                    },
+                },
+                {
+                    now: Date.now(),
+                    threadIds: ids,
+                    items: itemThreads(),
+                    trace,
+                },
+            );
 
             if (generation() !== startedIn) {
                 wanted = true;

@@ -1,10 +1,10 @@
 import { boardIssue } from '@lar-factory/shared/test/raw-items';
-import { openWorkRecords, WorkRecordError, workRecordsPath } from '@lar-factory/work-records';
+import { openWorkRecords, workRecordsPath } from '@lar-factory/work-records';
 import assert from 'node:assert/strict';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { test } from 'vite-plus/test';
 
-import { changeRecords, startBoard, until } from './server-support.ts';
+import { changeRecords, retryStale, startBoard, until } from './server-support.ts';
 import type { Board } from './server-support.ts';
 
 /** Waits for the board's first read to land and settle, so no read it asks for itself is still to come. */
@@ -48,17 +48,7 @@ test("a dossier's map and every item's blockers reach the page; only the bodies 
     const shown = await changeRecords(
         board,
         (records) => {
-            // The running board can record an observation between this read and write.
-            for (let attempt = 0; ; attempt++) {
-                try {
-                    records.addBlocker(featureId, records.read(featureId).revision, conceptId);
-
-                    return;
-                } catch (error) {
-                    if (!(error instanceof WorkRecordError) || error.code !== 'stale-revision' || attempt >= 4)
-                        throw error;
-                }
-            }
+            retryStale(() => records.addBlocker(featureId, records.read(featureId).revision, conceptId));
         },
         featureId,
         (item) => item.blockers.length > 0,

@@ -1,3 +1,4 @@
+import { getDefaultGitHubHttpClient } from './github-http.ts';
 import { decodePart, isRecord, onAzure, sameRepo, type RepositorySetup } from './index.ts';
 // Node entry used by the installed command and the board. Discovery only reads provider metadata.
 import { providerCommand as commandOutput } from './provider-command.ts';
@@ -12,13 +13,13 @@ export interface VocabularyReads {
     azure(repo: string, resource: 'workitemtypes' | 'tags'): Promise<unknown>;
 }
 
-async function jsonCommand(command: 'gh' | 'az', args: string[]): Promise<unknown> {
+async function jsonCommand(command: 'az', args: string[]): Promise<unknown> {
     return JSON.parse(await commandOutput(command, args));
 }
 
-/** Uses each provider CLI's existing local login, without reading or persisting its credentials. */
+/** Uses the in-process GitHub HTTP client and Azure CLI's existing local login, without reading or persisting credentials. */
 export const vocabularyReads: VocabularyReads = {
-    github: (path) => jsonCommand('gh', ['api', '--method', 'GET', path, '--paginate', '--slurp']),
+    github: (path) => getDefaultGitHubHttpClient().getPages(path),
     azure: (repo, resource) => readAzureVocabulary(repo, resource),
 };
 

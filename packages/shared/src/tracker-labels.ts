@@ -1,5 +1,6 @@
-// Node entry: each tracker's adapter for the label operations in tracker-capabilities.ts, through its CLI's local login.
+// Node entry: each tracker's adapter for the label operations in tracker-capabilities.ts.
 import { assertAzureWriteAllowed } from './azure-safety.ts';
+import { getDefaultGitHubHttpClient, type GitHubHttpClient } from './github-http.ts';
 import {
     decodePart,
     isRecord,
@@ -17,10 +18,11 @@ import {
     type TrackerLabels,
 } from './tracker-capabilities.ts';
 
-/** Runs each CLI; tests stand in for them. */
+/** Runs each CLI (and optional GitHub HTTP client for reads); tests stand in for them. */
 interface LabelCommands {
     gh: (args: string[], input?: string) => Promise<string>;
     az: (args: string[]) => Promise<string>;
+    githubHttp?: Partial<Pick<GitHubHttpClient, 'get' | 'getPages'>>;
 }
 
 const COMMANDS: LabelCommands = {
@@ -38,10 +40,18 @@ function labelPathPart(name: string): string {
     return encodeURIComponent(name);
 }
 
-function githubLabels(repo: string, gh: LabelCommands['gh']): TrackerLabels {
+function githubLabels(repo: string, gh: LabelCommands['gh'], githubHttp?: LabelCommands['githubHttp']): TrackerLabels {
     const api = async (method: string, path: string, body?: unknown): Promise<unknown> => {
         const answer = await gh(
-            ['api', '--method', method, path, ...(body === undefined ? [] : ['--input', '-'])],
+            [
+                'api',
+                '--hostname',
+                'github.com',
+                '--method',
+                method,
+                path,
+                ...(body === undefined ? [] : ['--input', '-']),
+            ],
             body === undefined ? undefined : JSON.stringify(body),
         );
 
@@ -60,9 +70,9 @@ function githubLabels(repo: string, gh: LabelCommands['gh']): TrackerLabels {
 
     return {
         list: async () => {
-            const pages = JSON.parse(
-                await gh(['api', '--method', 'GET', `${labels}?per_page=100`, '--paginate', '--slurp']),
-            ) as unknown;
+            const pages = await (githubHttp?.getPages
+                ? githubHttp.getPages<unknown>(`${labels}?per_page=100`)
+                : getDefaultGitHubHttpClient().getPages<unknown>(`${labels}?per_page=100`));
 
             if (!Array.isArray(pages)) throw new Error('GitHub returned an unreadable list of labels.');
 
@@ -89,20 +99,25 @@ function githubLabels(repo: string, gh: LabelCommands['gh']): TrackerLabels {
     };
 }
 
-function githubKinds(repo: string, gh: LabelCommands['gh']): TicketKinds {
+function githubKinds(repo: string, gh: LabelCommands['gh'], githubHttp?: LabelCommands['githubHttp']): TicketKinds {
     const issue = (ticket: number) => `repos/${repo}/issues/${ticket}`;
 
     return {
         read: async (ticket) => {
-            const raw = JSON.parse(await gh(['api', '--method', 'GET', issue(ticket)])) as {
-                labels?: { name: string }[];
-                type?: { name: string } | null;
-            };
+            const path = issue(ticket);
+            const raw = await (githubHttp?.get
+                ? githubHttp.get<{ labels?: { name: string }[]; type?: { name: string } | null }>(path)
+                : getDefaultGitHubHttpClient().get<{ labels?: { name: string }[]; type?: { name: string } | null }>(
+                      path,
+                  ));
 
             return { labels: (raw.labels ?? []).map(({ name }) => name), type: raw.type?.name ?? null };
         },
         setType: async (ticket, type) => {
-            await gh(['api', '--method', 'PATCH', issue(ticket), '--input', '-'], JSON.stringify({ type }));
+            await gh(
+                ['api', '--hostname', 'github.com', '--method', 'PATCH', issue(ticket), '--input', '-'],
+                JSON.stringify({ type }),
+            );
         },
         boardTypes: async () => null,
     };
@@ -330,9 +345,13 @@ function azureKinds(repo: string, az: LabelCommands['az']): TicketKinds {
 }
 
 /** The type reads and writes of the tracker holding `repo`, a repository key. */
-export const ticketKinds = (repo: string, commands: LabelCommands = COMMANDS): TicketKinds =>
-    onAzure(repo) ? azureKinds(repo, commands.az) : githubKinds(repo, commands.gh);
+export const ticketKinds = (repo: string, commands: Partial<LabelCommands> = {}): TicketKinds =>
+    onAzure(repo)
+        ? azureKinds(repo, commands.az ?? COMMANDS.az)
+        : githubKinds(repo, commands.gh ?? COMMANDS.gh, commands.githubHttp);
 
 /** The label operations of the tracker holding `repo`, a repository key. */
-export const trackerLabels = (repo: string, commands: LabelCommands = COMMANDS): TrackerLabels =>
-    onAzure(repo) ? azureLabels(repo, commands.az) : githubLabels(repo, commands.gh);
+export const trackerLabels = (repo: string, commands: Partial<LabelCommands> = {}): TrackerLabels =>
+    onAzure(repo)
+        ? azureLabels(repo, commands.az ?? COMMANDS.az)
+        : githubLabels(repo, commands.gh ?? COMMANDS.gh, commands.githubHttp);

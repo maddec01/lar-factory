@@ -2,9 +2,14 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { expect, test } from 'vite-plus/test';
+import { afterEach, expect, test, vi } from 'vite-plus/test';
 
-import { discoverVocabulary, type VocabularyReads } from './publication-settings.ts';
+import { createGitHubHttpClient, getDefaultGitHubHttpClient, setDefaultGitHubHttpClient } from './github-http.ts';
+import { discoverTicketOptions, discoverVocabulary, type VocabularyReads } from './publication-settings.ts';
+
+afterEach(() => {
+    vi.unstubAllEnvs();
+});
 
 const available: VocabularyReads = {
     github: async (path) =>
@@ -133,4 +138,72 @@ test('explicit label creation requires verified access and reuses existing label
         await saveVocabularyLabels('org/repo', ['BACKEND', 'new'], discovery, { 'manage-labels': 'allowed' }, create),
     ).toEqual(['backend', 'new']);
     expect(created).toEqual(['new']);
+});
+
+test('default GitHub vocabulary and ticket-option reads paginate through GitHubHttpClient and classify HTTP errors', async (t) => {
+    vi.stubEnv('GH_PATH', '/nonexistent-gh-for-test');
+
+    const previous = getDefaultGitHubHttpClient();
+    const requests: string[] = [];
+    const fetchMock: typeof globalThis.fetch = async (input) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+
+        requests.push(url);
+
+        if (url === 'https://api.github.com/repos/org/repo')
+            return new Response(JSON.stringify({ owner: { type: 'Organization' } }), { status: 200 });
+
+        if (url === 'https://api.github.com/repos/org/repo/labels?per_page=100')
+            return new Response(JSON.stringify([{ name: 'backend', color: '112233' }]), {
+                status: 200,
+                headers: { link: '<https://api.github.com/repos/org/repo/labels?per_page=100&page=2>; rel="next"' },
+            });
+
+        if (url === 'https://api.github.com/repos/org/repo/labels?per_page=100&page=2')
+            return new Response(JSON.stringify([{ name: 'frontend', color: '445566' }]), { status: 200 });
+
+        if (url === 'https://api.github.com/repos/org/repo/issue-types')
+            return new Response(JSON.stringify([{ name: 'Bug' }]), { status: 200 });
+
+        if (url === 'https://api.github.com/repos/org/repo/assignees?per_page=100')
+            return new Response(JSON.stringify([{ login: 'alice' }]), { status: 200 });
+
+        if (url === 'https://api.github.com/repos/org/repo/milestones?state=open&per_page=100')
+            return new Response(JSON.stringify([{ number: 4, title: 'v1.0' }]), { status: 200 });
+
+        if (url === 'https://api.github.com/repos/org/err-repo')
+            return new Response(JSON.stringify({ owner: { type: 'Organization' } }), { status: 200 });
+
+        if (url === 'https://api.github.com/repos/org/err-repo/issue-types')
+            return new Response(JSON.stringify({ message: 'Gone' }), { status: 410 });
+
+        if (url === 'https://api.github.com/repos/org/err-repo/labels?per_page=100')
+            return new Response(JSON.stringify({ message: 'Forbidden' }), { status: 403 });
+
+        return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
+    };
+
+    t.onTestFinished(() => setDefaultGitHubHttpClient(previous));
+    setDefaultGitHubHttpClient(
+        createGitHubHttpClient({ fetch: fetchMock, env: { GH_TOKEN: 'test-token' }, readGhToken: async () => '' }),
+    );
+
+    const options = await discoverTicketOptions({ repo: 'org/repo', role: '', labels: [] });
+
+    expect(options).toEqual({
+        provider: 'github',
+        labels: ['backend', 'frontend'],
+        labelColors: { backend: '112233', frontend: '445566' },
+        types: ['Bug'],
+        assignees: ['alice'],
+        milestones: [{ value: '4', name: 'v1.0' }],
+        iterations: [],
+        problems: [],
+    });
+    expect(requests).toContain('https://api.github.com/repos/org/repo/labels?per_page=100&page=2');
+
+    const failed = await discoverVocabulary('org/err-repo');
+
+    expect(failed.types).toMatchObject({ state: 'unsupported', reason: expect.stringContaining('HTTP 410') });
+    expect(failed.labels).toMatchObject({ state: 'refused', reason: expect.stringContaining('HTTP 403') });
 });

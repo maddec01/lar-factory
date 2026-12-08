@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'vite-plus/test';
 
 import { t3Settings, tempDir } from '../../test/stats-db.ts';
-import { readT3Settings, t3Running } from './t3-settings.ts';
+import { readStoredCursorApiKey, readT3Settings, t3Running } from './t3-settings.ts';
 
 test('T3 Code runs while its runtime file names a live process', (t) => {
     const dir = tempDir(t, 'lar-t3-runtime-');
@@ -130,4 +130,98 @@ test('readT3Settings resolves default and configured homes for Pi, OpenCode, Mus
         home: '/home/ag-a',
         extraHomes: ['/var/ag-b', join(dir, 'providers', 'antigravity', hash('antigravity-work'), 'antigravity-acp')],
     });
+});
+
+test('readT3Settings exposes Cursor instances with trimmed CURSOR_API_KEY and stateDir', (t) => {
+    const dir = tempDir(t, 'lar-t3-cursor-settings-');
+    const missingSettings = readT3Settings(join(dir, 'missing.json'), '/home');
+
+    assert.equal(missingSettings.stateDir, dir);
+    assert.deepEqual(missingSettings.cursorInstances.get('cursor'), {});
+
+    const settingsPath = join(dir, 'settings.json');
+
+    writeFileSync(
+        settingsPath,
+        JSON.stringify({
+            providerInstances: {
+                cursor: {
+                    driver: 'cursor',
+                    environment: [{ name: 'CURSOR_API_KEY', value: '  key-default  ' }],
+                },
+                'cursor-work': {
+                    driver: 'cursor',
+                    environment: [{ name: 'CURSOR_API_KEY', value: 'key-work' }],
+                },
+                'cursor-blank': {
+                    driver: 'cursor',
+                    environment: [{ name: 'CURSOR_API_KEY', value: '   ' }],
+                },
+            },
+        }),
+    );
+
+    const settings = readT3Settings(settingsPath, '/home');
+
+    assert.equal(settings.stateDir, dir);
+    assert.deepEqual(settings.cursorInstances.get('cursor'), { apiKey: 'key-default' });
+    assert.deepEqual(settings.cursorInstances.get('cursor-work'), { apiKey: 'key-work' });
+    assert.deepEqual(settings.cursorInstances.get('cursor-blank'), {});
+});
+
+test('readStoredCursorApiKey loads unexpired T3 sign-in credentials and skips missing, expired, or malformed files', (t) => {
+    const stateDir = tempDir(t, 'lar-t3-cursor-secrets-');
+    const secretsDir = join(stateDir, 'secrets');
+    const now = Date.parse('2026-10-20T12:00:00Z');
+    const secretFile = (instanceId: string) =>
+        join(secretsDir, `provider-auth-${createHash('sha256').update(`6:cursor${instanceId}`).digest('hex')}.bin`);
+
+    mkdirSync(secretsDir, { recursive: true });
+
+    assert.equal(readStoredCursorApiKey(stateDir, 'cursor', now), undefined, 'missing file');
+
+    writeFileSync(
+        secretFile('cursor'),
+        JSON.stringify({
+            version: 1,
+            backendUrl: 'https://api2.cursor.sh',
+            apiKey: '  stored-key-1  ',
+            createdAtMs: now - 60_000,
+            apiKeyExpiresAtMs: now + 60_000,
+            email: 'dev@example.com',
+        }),
+    );
+    assert.equal(readStoredCursorApiKey(stateDir, 'cursor', now), 'stored-key-1');
+
+    writeFileSync(
+        secretFile('cursor-no-expiry'),
+        JSON.stringify({
+            version: 1,
+            backendUrl: 'https://api2.cursor.sh',
+            apiKey: 'stored-key-2',
+            createdAtMs: now - 60_000,
+        }),
+    );
+    assert.equal(readStoredCursorApiKey(stateDir, 'cursor-no-expiry', now), 'stored-key-2');
+
+    writeFileSync(
+        secretFile('cursor-expired'),
+        JSON.stringify({
+            version: 1,
+            backendUrl: 'https://api2.cursor.sh',
+            apiKey: 'expired-key',
+            createdAtMs: now - 120_000,
+            apiKeyExpiresAtMs: now,
+        }),
+    );
+    assert.equal(readStoredCursorApiKey(stateDir, 'cursor-expired', now), undefined);
+
+    writeFileSync(secretFile('cursor-malformed'), '{not json');
+    assert.equal(readStoredCursorApiKey(stateDir, 'cursor-malformed', now), undefined);
+
+    writeFileSync(
+        secretFile('cursor-wrong-version'),
+        JSON.stringify({ version: 2, backendUrl: 'https://api2.cursor.sh', apiKey: 'k', createdAtMs: now }),
+    );
+    assert.equal(readStoredCursorApiKey(stateDir, 'cursor-wrong-version', now), undefined);
 });

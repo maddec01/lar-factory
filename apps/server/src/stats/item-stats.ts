@@ -13,11 +13,12 @@ import { readFile, stat } from 'node:fs/promises';
 
 import { codexTurnSelections, readT3Db } from '../t3/t3-db.ts';
 import type { CodexTurnSelection, ThreadRows, ThreadSession } from '../t3/t3-db.ts';
-import { readT3Settings } from '../t3/t3-settings.ts';
-import type { InstanceHome, T3Settings, TranscriptDriver } from '../t3/t3-settings.ts';
+import { readStoredCursorApiKey, readT3Settings } from '../t3/t3-settings.ts';
+import type { T3Settings, TranscriptDriver } from '../t3/t3-settings.ts';
 import { agentTime } from './agent-time.ts';
 import { antigravityRateModel, antigravitySessions } from './antigravity-usage.ts';
 import { codexServiceTier } from './codex-usage.ts';
+import { cursorRateModel, cursorSessions } from './cursor-usage.ts';
 import { openCodeSessions } from './opencode-usage.ts';
 import { grokSessions, museSessions, piRateModel, piSessions } from './provider-usage.ts';
 import { createReadTrace } from './read-trace.ts';
@@ -59,6 +60,8 @@ export interface StatsSources {
     settings: string;
     rates: string;
     home: string;
+    /** Optional fetch override for Cursor remote usage requests (used in tests). */
+    cursorFetch?: typeof fetch;
 }
 
 // How each provider driver whose sessions count lists its local usage records.
@@ -73,7 +76,13 @@ const DISCOVERY: Record<TranscriptDriver, (home: string, trace: ReadTrace) => Pr
 };
 
 const providerRateModel = (provider: UsageProvider, model: string): string | undefined =>
-    provider === 'pi' ? piRateModel(model) : provider === 'antigravity' ? antigravityRateModel(model) : undefined;
+    provider === 'pi'
+        ? piRateModel(model)
+        : provider === 'antigravity'
+          ? antigravityRateModel(model)
+          : provider === 'cursor'
+            ? cursorRateModel(model)
+            : undefined;
 
 /** The rate table as last read, kept until the file changes: the document runs to megabytes. */
 let rateTable: { path: string; mtimeMs: number; size: number; rates: RateTable } | undefined;
@@ -222,18 +231,49 @@ async function withCodexServiceTiers(
     return resolved;
 }
 
-/** Each session a read counts, once per root, in T3's order, under the home(s) of its own provider instance. */
+/** Each session a read counts, once per root or remote account, in T3's order, under its own provider instance. */
 async function sessionsToRead(
-    homes: Map<string, InstanceHome>,
+    settings: T3Settings,
     sessions: readonly ThreadSession[],
+    now: number,
     trace: ReadTrace,
+    cursorFetch?: typeof fetch,
 ): Promise<{ thread: string; session: string; transcripts: SessionTranscripts }[]> {
     const discovered = new Map<string, SessionTranscripts>();
+    const cursorKeys = new Map<string, string | undefined>();
     const read = new Set<string>();
     const found = [];
 
     for (const { thread, driver, instance, session } of sessions) {
-        const source = homes.get(instance);
+        if (driver === 'cursor') {
+            let apiKey: string | undefined;
+
+            if (cursorKeys.has(instance)) {
+                apiKey = cursorKeys.get(instance);
+            } else {
+                apiKey =
+                    settings.cursorInstances.get(instance)?.apiKey ??
+                    readStoredCursorApiKey(settings.stateDir, instance, now);
+                cursorKeys.set(instance, apiKey);
+            }
+
+            if (!apiKey) continue;
+
+            const at = `cursor\0${apiKey}`;
+
+            if (read.has(`${at}\0${session}`)) continue;
+
+            read.add(`${at}\0${session}`);
+
+            let transcripts = discovered.get(at);
+
+            if (!transcripts) discovered.set(at, (transcripts = await cursorSessions(apiKey, now, trace, cursorFetch)));
+
+            found.push({ thread, session, transcripts });
+            continue;
+        }
+
+        const source = settings.instanceHomes.get(instance);
 
         if (!source || source.driver !== driver) continue;
 
@@ -347,7 +387,7 @@ export async function itemStats(
 
     const settings = readT3Settings(sources.settings, sources.home);
     const pricing = await loadPricing(sources.rates, settings, trace);
-    const found = await sessionsToRead(settings.instanceHomes, sessions, trace);
+    const found = await sessionsToRead(settings, sessions, now, trace, sources.cursorFetch);
 
     trace.step('warm');
 

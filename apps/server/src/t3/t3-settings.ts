@@ -2,7 +2,9 @@
 // read-only. The settings parts follow pingdotgg/t3code main at
 // 7b89e29a6da8ce2dcb1ee1bb975f8ab0a440bbb6: apps/server/src/usage/UsageService.ts,
 // claudeUsageReader, codexUsageReader, piUsageReader, openCodeUsageReader,
-// museUsageReader (with MuseUsageHome's cached homes) and AntigravityUsage.
+// museUsageReader (with MuseUsageHome's cached homes), AntigravityUsage,
+// packages/provider-cursor/src/server/credentialStore.ts and
+// apps/server/src/provider/ProviderCredentialStore.ts.
 // Whether T3 Code runs follows main at 1c1050eb7fddeedb80cc624dcd834e2a04377b1c:
 // apps/server/src/serverRuntimeState.ts.
 
@@ -105,16 +107,25 @@ const TRANSCRIPT_DRIVERS = new Set(['claudeAgent', 'codex', 'pi', 'opencode', 'm
 export type TranscriptDriver = 'claudeAgent' | 'codex' | 'pi' | 'opencode' | 'muse' | 'grok' | 'antigravity';
 
 /** A provider instance's local usage storage: its driver, primary home and any extra roots. */
-export interface InstanceHome {
+interface InstanceHome {
     driver: TranscriptDriver;
     home: string;
     extraHomes?: readonly string[];
 }
 
+/** A Cursor provider instance's configured API key override, if any. */
+interface CursorInstance {
+    apiKey?: string;
+}
+
 /** What item stats read from T3's settings. */
 export interface T3Settings {
+    /** T3's state directory (`dirname(settingsPath)`). */
+    stateDir: string;
     /** Each local usage provider instance's home(s), by instance id. */
     instanceHomes: Map<string, InstanceHome>;
+    /** Each Cursor provider instance's configured `CURSOR_API_KEY` override, by instance id. */
+    cursorInstances: Map<string, CursorInstance>;
     /** The user's prices by model. */
     priceOverrides: Record<string, PriceOverride>;
     /** The user's model aliases. */
@@ -128,10 +139,43 @@ export function readT3Settings(path: string, home: string): T3Settings {
     const museCachedHomes = readMuseCachedHomes(stateDir);
 
     return {
+        stateDir,
         instanceHomes: instanceHomes(settings?.providerInstances, home, stateDir, museCachedHomes),
+        cursorInstances: cursorInstances(settings?.providerInstances),
         priceOverrides: priceOverrides(settings?.usagePriceOverrides),
         modelAliases: modelAliases(settings?.usageModelAliases),
     };
+}
+
+/**
+ * The unexpired Cursor API key from T3's stored sign-in credential file for `instanceId`, read-only.
+ * Missing, malformed, or expired files return undefined without throwing.
+ */
+export function readStoredCursorApiKey(stateDir: string, instanceId: string, nowMs = Date.now()): string | undefined {
+    const bindingHash = createHash('sha256').update(`6:cursor${instanceId}`).digest('hex');
+    const stored = readJsonRecord(join(stateDir, 'secrets', `provider-auth-${bindingHash}.bin`));
+
+    if (!stored || stored.version !== 1) return undefined;
+
+    const { backendUrl, apiKey, createdAtMs, apiKeyExpiresAtMs, email } = stored;
+
+    if (
+        typeof backendUrl !== 'string' ||
+        typeof apiKey !== 'string' ||
+        typeof createdAtMs !== 'number' ||
+        !Number.isFinite(createdAtMs) ||
+        (apiKeyExpiresAtMs !== undefined &&
+            (typeof apiKeyExpiresAtMs !== 'number' || !Number.isFinite(apiKeyExpiresAtMs))) ||
+        (email !== undefined && typeof email !== 'string')
+    ) {
+        return undefined;
+    }
+
+    const key = apiKey.trim();
+
+    if (!key) return undefined;
+
+    return apiKeyExpiresAtMs === undefined || apiKeyExpiresAtMs > nowMs ? key : undefined;
 }
 
 const isTranscriptDriver = (driver: unknown): driver is TranscriptDriver =>
@@ -417,6 +461,28 @@ function instanceHomes(
     }
 
     return homes;
+}
+
+/**
+ * Each Cursor provider instance with any configured `CURSOR_API_KEY` environment override.
+ * The built-in `cursor` instance is always present even when settings omit it or can't be read.
+ */
+function cursorInstances(instances: unknown): Map<string, CursorInstance> {
+    const result = new Map<string, CursorInstance>([['cursor', {}]]);
+
+    if (!isRecord(instances)) return result;
+
+    for (const [id, instance] of Object.entries(
+        instances as Record<string, { driver?: unknown; environment?: unknown } | null>,
+    )) {
+        if (instance?.driver !== 'cursor') continue;
+
+        const apiKey = instanceEnvironment(instance.environment).CURSOR_API_KEY?.trim();
+
+        result.set(id, apiKey ? { apiKey } : {});
+    }
+
+    return result;
 }
 
 const isPrice = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0;

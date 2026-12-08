@@ -1,6 +1,8 @@
 import {
+    onAzure,
     sampleActivityFrom,
     sameLabel,
+    sameRepo,
     type LabelChange,
     SETTLED_FIRST_READ,
     trackerCapabilities,
@@ -127,7 +129,33 @@ export async function createSampleBoard(board: BoardState, fixture: BoardData) {
         board.update({ itemSourceProblems: read.problems, error: null });
         reread();
     };
-    const provider = sampleProvider(tracker, refresh);
+    const baseProvider = sampleProvider(tracker, refresh);
+    let unlistedAzureId: string | undefined;
+    const provider = {
+        ...baseProvider,
+        async readSpec(repo: string, number: number) {
+            if (unlistedAzureId) {
+                const record = records.read(unlistedAzureId);
+
+                if (
+                    sameRepo(record.repository, repo) &&
+                    record.ticket?.toLowerCase() === `${repo}#${number}`.toLowerCase()
+                )
+                    return {
+                        repository: record.repository,
+                        number,
+                        title: record.title,
+                        body: records.initialContext(record.workId),
+                        version: String(record.revision),
+                        kind: record.kind === 'slice' ? 'issue' : record.kind,
+                        editorWrite: true,
+                        titleEditorWrite: true,
+                    };
+            }
+
+            return baseProvider.readSpec!(repo, number);
+        },
+    };
     const adding = createCapture({
         board,
         items,
@@ -368,6 +396,26 @@ export async function createSampleBoard(board: BoardState, fixture: BoardData) {
                 reread();
 
                 return { status: 200, body: { workIds, error: null } };
+            }
+
+            if (input.action === 'unlisted-azure-ticket') {
+                const repo = repos().find((r) => onAzure(r.repo) && r.repo.startsWith('lar-factory-sample/'))?.repo;
+
+                if (!repo) return { status: 400, body: { error: 'No fake Azure DevOps sample repository.' } };
+
+                unlistedAzureId ??= records.create({
+                    repository: repo,
+                    title: 'Sync offline field notes when the tablet reconnects',
+                    kind: 'improvement',
+                    status: 'Queued',
+                    ticket: `${repo}#7402`,
+                    context:
+                        'Queue offline field notes on the tablet and send them once the connection returns. This Azure DevOps work item sits outside the team backlog read so reviewers can check its fallback link.',
+                }).workId;
+
+                reread();
+
+                return { status: 200, body: { workId: unlistedAzureId, error: null } };
             }
 
             if (input.action === 'retro') return sampleRetro(records, repos, reread, input);

@@ -72,10 +72,13 @@ test("saving a GitHub issue's description edits its body with gh, and its detail
 });
 
 const labelWrite = (board: Board, body: object) => board.post(body, board.url, '/api/item-labels');
+const methodIndex = (args: string[]) => args.indexOf('--method');
 const labelCalls = async (board: Board) =>
-    (await board.calls()).filter(
-        (args) => args[0] === 'api' && args[1] === '--method' && /\/issues\/12\/labels/.test(String(args[3])),
-    );
+    (await board.calls()).filter((args) => {
+        const idx = methodIndex(args);
+
+        return args[0] === 'api' && idx > 0 && /\/issues\/12\/labels/.test(String(args[idx + 2]));
+    });
 
 /** A home with `tag-ticket` access `allowed` or refused on this repository. */
 function taggingHome(t: TestContext, allowed = true): Record<string, string> {
@@ -126,7 +129,11 @@ test("adding and removing a GitHub label each make one call, and the reply's row
 
     assert.deepEqual([removed.status, afterRemove.board.items[0]!.labels], [200, ['status-list', 'area-ui']]);
     assert.deepEqual(
-        (await labelCalls(board)).map((args) => [args[2], args[3]]),
+        (await labelCalls(board)).map((args) => {
+            const idx = methodIndex(args);
+
+            return [args[idx + 1], args[idx + 2]];
+        }),
         [
             ['POST', 'repos/maddec01/lar-factory/issues/12/labels'],
             ['DELETE', 'repos/maddec01/lar-factory/issues/12/labels/docs'],
@@ -194,6 +201,10 @@ test('changing a kind swaps the ticket through the tracker, and the reply and la
     assert.deepEqual(shown.labels.filter((l) => l !== 'status-list').sort(), ['docs', 'type: feature']);
     await until(board, (d) => d.items[0]!.labels.includes('type: feature') && d.items[0]!.kind === 'feature');
     assert.ok(
-        (await board.calls()).some((args) => args[2] === 'PATCH' && args[3] === 'repos/maddec01/lar-factory/issues/12'),
+        (await board.calls()).some((args) => {
+            const idx = methodIndex(args);
+
+            return idx > 0 && args[idx + 1] === 'PATCH' && args[idx + 2] === 'repos/maddec01/lar-factory/issues/12';
+        }),
     );
 });

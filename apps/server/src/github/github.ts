@@ -258,9 +258,9 @@ interface LightIssue {
 
 type RateLimits = Record<string, { limit: number; remaining: number; reset: number }>;
 
-/** GitHub's rate limits by resource, from its rate_limit endpoint, which costs no quota. */
-const rateLimits = async (): Promise<RateLimits> =>
-    (JSON.parse(await gh(['api', 'rate_limit'], undefined, false)) as { resources: RateLimits }).resources;
+/** GitHub's rate limits by resource, from its rate_limit endpoint, which costs no quota and bypasses cooldown. */
+const rateLimits = async (client: Pick<GitHubHttpClient, 'get'> = rawGitHubHttpClient): Promise<RateLimits> =>
+    (await client.get<{ resources: RateLimits }>('rate_limit')).resources;
 
 /** When the exhausted rate limit resets, in ms since the epoch; null when none is exhausted, as after a secondary limit. */
 async function ghReset(): Promise<number | null> {
@@ -272,8 +272,8 @@ async function ghReset(): Promise<number | null> {
 }
 
 /** Whether less than a fifth of gh's REST or GraphQL quota is left, so the board keeps every source at its idle pace. */
-export async function ghQuotaLow(): Promise<boolean> {
-    const limits = await rateLimits();
+export async function ghQuotaLow(client: Pick<GitHubHttpClient, 'get'> = rawGitHubHttpClient): Promise<boolean> {
+    const limits = await rateLimits(client);
 
     return ['core', 'graphql'].some(
         (name) => limits[name] !== undefined && limits[name].remaining < limits[name].limit / 5,
@@ -486,8 +486,20 @@ export async function getIfChanged<T>(
 }
 
 /** Check list access without loading issue bodies, history or PR evidence. */
-export async function checkIssueListAccess(repo: string, run: (args: string[]) => Promise<string> = gh): Promise<void> {
-    await run(['api', `repos/${repo}/issues?state=open&per_page=1`, '--jq', 'length']);
+export async function checkIssueListAccess(
+    repo: string,
+    run?: (args: string[]) => Promise<string>,
+    client?: Pick<GitHubHttpClient, 'get'>,
+): Promise<void> {
+    const path = `repos/${repo}/issues?state=open&per_page=1`;
+
+    if (run && !client) {
+        await run(['api', path, '--jq', 'length']);
+
+        return;
+    }
+
+    await (client ?? boardGitHubHttpClient).get<unknown[]>(path);
 }
 
 /** Repository role and separate evidence of the authenticated token's write scopes. */
@@ -502,30 +514,57 @@ export interface RepositoryAccess {
 /** A user's repository role does not establish the scopes granted to their token. */
 export async function repositoryAccess(
     repo: string,
-    run: (args: string[]) => Promise<string> = gh,
+    run?: (args: string[]) => Promise<string>,
+    client?: Pick<GitHubHttpClient, 'getWithHeaders'>,
 ): Promise<RepositoryAccess> {
-    const out = await run([
-        'api',
-        `repos/${repo}`,
-        '--include',
-        '--jq',
-        '{push: .permissions.push, triage: .permissions.triage, issues: .has_issues, private: .private}',
-    ]);
-    const split = /\r?\n\r?\n/.exec(out);
-    const headers = split ? out.slice(0, split.index) : '';
-    const raw = JSON.parse(split ? out.slice(split.index + split[0].length) : out) as Record<string, unknown>;
-    const scopeHeader = /^x-oauth-scopes:[ \t]*([^\r\n]*)/im.exec(headers)?.[1]?.trim();
+    let push: unknown;
+    let triage: unknown;
+    let issues: unknown;
+    let isPrivate: unknown;
+    let scopeHeader: string | undefined;
+
+    if (run && !client) {
+        const out = await run([
+            'api',
+            `repos/${repo}`,
+            '--include',
+            '--jq',
+            '{push: .permissions.push, triage: .permissions.triage, issues: .has_issues, private: .private}',
+        ]);
+        const split = /\r?\n\r?\n/.exec(out);
+        const headers = split ? out.slice(0, split.index) : '';
+        const raw = JSON.parse(split ? out.slice(split.index + split[0].length) : out) as Record<string, unknown>;
+
+        push = raw.push;
+        triage = raw.triage;
+        issues = raw.issues;
+        isPrivate = raw.private;
+        scopeHeader = /^x-oauth-scopes:[ \t]*([^\r\n]*)/im.exec(headers)?.[1]?.trim();
+    } else {
+        const { body, headers } = await (client ?? boardGitHubHttpClient).getWithHeaders<{
+            permissions?: { push?: unknown; triage?: unknown };
+            has_issues?: unknown;
+            private?: unknown;
+        }>(`repos/${repo}`);
+
+        push = body.permissions?.push;
+        triage = body.permissions?.triage;
+        issues = body.has_issues;
+        isPrivate = body.private;
+        scopeHeader = headers.get('x-oauth-scopes')?.trim() || undefined;
+    }
+
     // Classic OAuth scopes are exposed by GitHub. Fine-grained PATs and apps do not expose equivalent proof here.
     // https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps
     const scopes = scopeHeader ? scopeHeader.split(',').map((scope) => scope.trim()) : null;
     const tokenWrites = scopes
-        ? scopes.includes('repo') || (raw.private === false && scopes.includes('public_repo'))
+        ? scopes.includes('repo') || (isPrivate === false && scopes.includes('public_repo'))
         : undefined;
 
     return {
-        push: raw.push === true,
-        triage: raw.triage === true,
-        issues: raw.issues === true,
+        push: push === true,
+        triage: triage === true,
+        issues: issues === true,
         ...(tokenWrites !== undefined && { tokenWrites }),
     };
 }
@@ -918,8 +957,16 @@ function pullPath(url: string): string {
 }
 
 /** A PR's description as it is now, by the PR's URL; empty when it has none. */
-export async function readPrBody(url: string, run: (args: string[]) => Promise<string> = gh): Promise<string> {
-    const pr = JSON.parse(await run(['api', pullPath(url)])) as { body?: string | null };
+export async function readPrBody(
+    url: string,
+    run?: (args: string[]) => Promise<string>,
+    client?: Pick<GitHubHttpClient, 'get'>,
+): Promise<string> {
+    const path = pullPath(url);
+    const pr =
+        run && !client
+            ? (JSON.parse(await run(['api', '--hostname', 'github.com', path])) as { body?: string | null })
+            : await (client ?? boardGitHubHttpClient).get<{ body?: string | null }>(path);
 
     return pr.body ?? '';
 }
@@ -931,16 +978,27 @@ export async function editPrBody(
     run: (args: string[]) => Promise<string> = gh,
 ): Promise<void> {
     // -f sends the body as a string as is; -F would read a body starting with @ as a file.
-    await run(['api', '--method', 'PATCH', pullPath(url), '-f', `body=${body}`]);
+    await run(['api', '--hostname', 'github.com', '--method', 'PATCH', pullPath(url), '-f', `body=${body}`]);
 }
 
 /** The repository's default branch and the commit at its head. */
 export async function defaultBranchHead(
     repo: string,
-    run: (args: string[]) => Promise<string> = gh,
+    run?: (args: string[]) => Promise<string>,
+    client?: Pick<GitHubHttpClient, 'get'>,
 ): Promise<{ branch: string; sha: string }> {
-    const branch = (await run(['api', `repos/${repo}`, '--jq', '.default_branch'])).trim();
-    const sha = (await run(['api', `repos/${repo}/git/ref/heads/${branch}`, '--jq', '.object.sha'])).trim();
+    if (run && !client) {
+        const branch = (await run(['api', `repos/${repo}`, '--jq', '.default_branch'])).trim();
+        const sha = (await run(['api', `repos/${repo}/git/ref/heads/${branch}`, '--jq', '.object.sha'])).trim();
+
+        return { branch, sha };
+    }
+
+    const http = client ?? boardGitHubHttpClient;
+    const { default_branch: rawBranch } = await http.get<{ default_branch?: string }>(`repos/${repo}`);
+    const branch = (rawBranch ?? '').trim();
+    const { object } = await http.get<{ object?: { sha?: string } }>(`repos/${repo}/git/ref/heads/${branch}`);
+    const sha = (object?.sha ?? '').trim();
 
     return { branch, sha };
 }
@@ -955,11 +1013,22 @@ export interface CommitTree {
 export async function commitTree(
     repo: string,
     commit: string,
-    run: (args: string[]) => Promise<string> = gh,
+    run?: (args: string[]) => Promise<string>,
+    client?: Pick<GitHubHttpClient, 'get'>,
 ): Promise<CommitTree> {
-    const { sha, truncated, tree } = JSON.parse(
-        await run(['api', `repos/${repo}/git/trees/${commit}?recursive=1`]),
-    ) as { sha: string; truncated: boolean; tree: { path: string; mode: string; type: string; sha: string }[] };
+    const path = `repos/${repo}/git/trees/${commit}?recursive=1`;
+    const { sha, truncated, tree } =
+        run && !client
+            ? (JSON.parse(await run(['api', path])) as {
+                  sha: string;
+                  truncated: boolean;
+                  tree: { path: string; mode: string; type: string; sha: string }[];
+              })
+            : await (client ?? boardGitHubHttpClient).get<{
+                  sha: string;
+                  truncated: boolean;
+                  tree: { path: string; mode: string; type: string; sha: string }[];
+              }>(path);
 
     if (truncated) throw new Error('GitHub listed only part of its files, since it has too many.');
 
@@ -977,10 +1046,17 @@ export async function commitTree(
 async function branchHead(
     repo: string,
     branch: string,
-    run: (args: string[]) => Promise<string> = gh,
+    run?: (args: string[]) => Promise<string>,
+    client?: Pick<GitHubHttpClient, 'get'>,
 ): Promise<string | null> {
+    const path = `repos/${repo}/git/ref/heads/${branch}`;
+
     try {
-        return (await run(['api', `repos/${repo}/git/ref/heads/${branch}`, '--jq', '.object.sha'])).trim();
+        if (run && !client) return (await run(['api', path, '--jq', '.object.sha'])).trim();
+
+        const { object } = await (client ?? boardGitHubHttpClient).get<{ object?: { sha?: string } }>(path);
+
+        return (object?.sha ?? '').trim();
     } catch (err) {
         if (/HTTP 404/.test(message(err))) return null;
 
@@ -992,9 +1068,10 @@ async function branchHead(
 export async function branchExists(
     repo: string,
     branch: string,
-    run: (args: string[]) => Promise<string> = gh,
+    run?: (args: string[]) => Promise<string>,
+    client?: Pick<GitHubHttpClient, 'get'>,
 ): Promise<boolean> {
-    return (await branchHead(repo, branch, run)) !== null;
+    return (await branchHead(repo, branch, run, client)) !== null;
 }
 
 /**
@@ -1086,7 +1163,8 @@ export async function findIssues(
 export async function readIssue(
     repo: string,
     number: number,
-    run: (args: string[]) => Promise<string> = gh,
+    run?: (args: string[]) => Promise<string>,
+    client?: Pick<GitHubHttpClient, 'get'>,
 ): Promise<PickedTicket | null> {
     let issue: {
         number: number;
@@ -1098,9 +1176,13 @@ export async function readIssue(
         state: string;
         type?: { name: string } | null;
     };
+    const path = `repos/${repo}/issues/${number}`;
 
     try {
-        issue = JSON.parse(await run(['api', `repos/${repo}/issues/${number}`]));
+        issue =
+            run && !client
+                ? JSON.parse(await run(['api', path]))
+                : await (client ?? boardGitHubHttpClient).get<typeof issue>(path);
     } catch (err) {
         if (/Could not resolve to an issue/.test(message(err))) return null;
 
@@ -1176,17 +1258,24 @@ export async function deleteRemoteBranch(
     repo: string,
     branch: string,
     expectedHead?: string,
-    run: (args: string[]) => Promise<string> = gh,
+    run?: (args: string[]) => Promise<string>,
+    client?: Pick<GitHubHttpClient, 'get'>,
 ): Promise<void> {
     const ref = `repos/${repo}/git/refs/heads/${encodeURIComponent(branch)}`;
 
     if (expectedHead !== undefined) {
-        const current = (await run(['api', ref, '--jq', '.object.sha'])).trim();
+        const current =
+            client || !run
+                ? (
+                      (await (client ?? boardGitHubHttpClient).get<{ object?: { sha?: string } }>(ref)).object?.sha ??
+                      ''
+                  ).trim()
+                : (await run(['api', '--hostname', 'github.com', ref, '--jq', '.object.sha'])).trim();
 
         if (current !== expectedHead) throw new Error('GitHub branch changed. Inspect and confirm again.');
     }
 
     // GitHub's delete-ref API has no expected-object-ID precondition. Recheck through
     // the same authenticated provider immediately before deletion; Azure uses a CAS.
-    await run(['api', '--method', 'DELETE', ref]);
+    await (run ?? gh)(['api', '--hostname', 'github.com', '--method', 'DELETE', ref]);
 }

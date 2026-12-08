@@ -42,6 +42,15 @@ interface FakeGhState {
     details?: Record<string, unknown>;
     readHold?: string;
     fail?: string;
+    remaining?: number;
+    canPush?: boolean;
+    privateRepo?: boolean;
+    oauthScopes?: string | null;
+    files?: string[];
+    branches?: Record<string, string | null>;
+    branchRules?: Record<string, unknown[]>;
+    liveBodies?: Record<string, string>;
+    prReadDelay?: number;
 }
 
 function loadRepoIssues(options: FakeGhState): Record<string, FakeIssue[]> {
@@ -236,7 +245,20 @@ globalThis.fetch = async (input, init) => {
     appendFileSync(stateFile + '.http', JSON.stringify(['http-get', url]) + '\n');
 
     const options = JSON.parse(readFileSync(stateFile, 'utf8')) as FakeGhState;
-    const pathname = new URL(url).pathname;
+    const parsedUrl = new URL(url);
+    const pathname = parsedUrl.pathname;
+
+    if (pathname === '/rate_limit') {
+        const remaining = options.remaining ?? 5000;
+
+        return jsonResponse({
+            resources: {
+                core: { limit: 5000, remaining, reset: 1 },
+                graphql: { limit: 5000, remaining, reset: 1 },
+            },
+        });
+    }
+
     const issueMatch = /^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)$/.exec(pathname);
 
     if (issueMatch) {
@@ -257,6 +279,72 @@ globalThis.fetch = async (input, init) => {
         });
     }
 
+    const issuesListMatch = /^\/repos\/([^/]+\/[^/]+)\/issues$/.exec(pathname);
+
+    if (
+        issuesListMatch &&
+        parsedUrl.searchParams.get('state') === 'open' &&
+        parsedUrl.searchParams.get('per_page') === '1'
+    ) {
+        const repoIssues = loadRepoIssues(options);
+        const openIssues = (repoIssues[issuesListMatch[1]!] ?? []).filter(
+            (item) => (item.state ?? 'OPEN').toUpperCase() === 'OPEN',
+        );
+
+        return jsonResponse(openIssues.slice(0, 1));
+    }
+
+    const pullMatch = /^\/repos\/([^/]+\/[^/]+)\/pulls\/(\d+)$/.exec(pathname);
+
+    if (pullMatch) {
+        if (options.prReadDelay) await new Promise((resolve) => setTimeout(resolve, options.prReadDelay));
+
+        const prUrl = `https://github.com/${pullMatch[1]!}/pull/${pullMatch[2]!}`;
+        const read = Object.values(loadRepoIssues(options))
+            .flat()
+            .flatMap((issue) => issue.closedByPullRequestsReferences?.nodes ?? [])
+            .find((pr) => pr.url === prUrl);
+
+        return jsonResponse({ url: prUrl, body: options.liveBodies?.[prUrl] ?? read?.body ?? null });
+    }
+
+    const refMatch = /^\/repos\/([^/]+\/[^/]+)\/git\/refs?\/heads\/(.+)$/.exec(pathname);
+
+    if (refMatch) {
+        const branch = decodeURIComponent(refMatch[2]!);
+
+        if (branch === 'main') return jsonResponse({ object: { sha: 'abc123' } });
+
+        if (options.branches && branch in options.branches) return jsonResponse({ object: { sha: 'def456' } });
+
+        return jsonResponse({ message: 'Not Found' }, 404);
+    }
+
+    const treeMatch = /^\/repos\/([^/]+\/[^/]+)\/git\/trees\/([^/]+)$/.exec(pathname);
+
+    if (treeMatch) {
+        if (options.fail === 'tree') return jsonResponse({ message: 'Bad Gateway' }, 502);
+
+        return jsonResponse({
+            sha: 'tree0',
+            truncated: false,
+            tree: (options.files ?? []).map((path) => ({
+                path,
+                mode: '100644',
+                type: 'blob',
+                sha: `blob-${path}`,
+            })),
+        });
+    }
+
+    const rulesMatch = /^\/repos\/([^/]+\/[^/]+)\/rules\/branches\/(.+)$/.exec(pathname);
+
+    if (rulesMatch) {
+        const branch = decodeURIComponent(rulesMatch[2]!);
+
+        return jsonResponse(options.branchRules?.[branch] ?? []);
+    }
+
     const labelMatch = /^\/repos\/([^/]+\/[^/]+)\/labels\/([^/]+)$/.exec(pathname);
 
     if (labelMatch) {
@@ -275,7 +363,25 @@ globalThis.fetch = async (input, init) => {
 
         const [, repo, resource] = repoMatch;
 
-        if (!resource) return jsonResponse({ owner: { type: options.vocabulary?.ownerType ?? 'Organization' } });
+        if (!resource) {
+            const headers: Record<string, string> = { 'content-type': 'application/json' };
+
+            if (options.oauthScopes !== null) headers['x-oauth-scopes'] = options.oauthScopes ?? 'repo';
+
+            return new Response(
+                JSON.stringify({
+                    owner: { type: options.vocabulary?.ownerType ?? 'Organization' },
+                    default_branch: 'main',
+                    permissions: {
+                        push: options.canPush !== false,
+                        triage: options.canPush !== false,
+                    },
+                    has_issues: true,
+                    private: options.privateRepo === true,
+                }),
+                { status: 200, headers },
+            );
+        }
 
         if (resource === 'labels') {
             const labels = options.vocabulary?.labels ?? options.repoLabels?.[repo!] ?? [];

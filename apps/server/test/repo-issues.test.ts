@@ -205,14 +205,9 @@ test('repeated idle change checks reuse the in-process HTTP client and start no 
     const calls = await board.calls();
 
     assert.deepEqual(
-        calls.filter((args) => args[0] === 'api' && args[1] === '-i'),
+        calls.filter((args) => args[0] === 'api'),
         [],
-        'conditional reads must not spawn gh api -i',
-    );
-    assert.deepEqual(
-        calls.filter((args) => args[0] === 'api' && args[1] === 'graphql'),
-        [],
-        'GraphQL reads must not spawn gh api graphql',
+        'board reads and polls must not spawn gh api processes',
     );
     assert.deepEqual(
         calls.filter((args) => args[0] === 'auth' && args[1] === 'token'),

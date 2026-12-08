@@ -66,4 +66,16 @@ test('a fine-grained read-only token permits local setup without enabling concep
     assert.equal(saved.status, 200);
     assert.deepEqual(((await saved.json()) as { board: BoardData }).board.onboarding, []);
     assert.deepEqual((await board.calls()).filter(writesRepository), []);
+    assert.deepEqual(
+        (await board.calls()).filter((args) => args[0] === 'api'),
+        [],
+        'onboarding detection and setup verification must not spawn gh api',
+    );
+
+    const httpGets = (await board.httpCalls()).filter((entry) => entry[0] === 'http-get').map((entry) => entry[1]);
+
+    assert.ok(httpGets.includes('https://api.github.com/repos/acme/web'));
+    assert.ok(httpGets.includes('https://api.github.com/repos/acme/web/git/ref/heads/main'));
+    assert.ok(httpGets.includes('https://api.github.com/repos/acme/web/git/trees/abc123?recursive=1'));
+    assert.ok(httpGets.includes('https://api.github.com/repos/acme/web/issues?state=open&per_page=1'));
 });

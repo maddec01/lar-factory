@@ -22,6 +22,7 @@ const handles: { records: WorkRecords; dir: string }[] = [];
 
 afterEach(() => {
     vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
     for (const { records, dir } of handles.splice(0)) {
         records.close();
         rmSync(dir, { recursive: true, force: true });
@@ -184,6 +185,7 @@ test('GitHub structural commits append comments, preserve interleaved author edi
         `#!/usr/bin/env node
 import {readFileSync,writeFileSync,renameSync} from 'node:fs';
 const args=process.argv.slice(2),stateFile=${JSON.stringify(state)},state=JSON.parse(readFileSync(stateFile,'utf8'));
+if(args[0]==='auth'&&args[1]==='token'){state.tokenReads=(state.tokenReads||0)+1;const next=stateFile+'.'+process.pid;writeFileSync(next,JSON.stringify(state));renameSync(next,stateFile);process.stdout.write('fixture-token\\n');process.exit(0);}
 const path=args.find(arg=>arg.startsWith('repos/')),method=args.includes('--method')?args[args.indexOf('--method')+1]:'GET';
 const payload=args.includes('--input')?JSON.parse(readFileSync(0,'utf8')):undefined;
 const emit=value=>process.stdout.write(JSON.stringify(value)),save=()=>{const next=stateFile+'.'+process.pid;writeFileSync(next,JSON.stringify(state));renameSync(next,stateFile);};
@@ -191,10 +193,7 @@ if(method!=='GET')state.writes.push({path,method,payload});
 if(method==='PATCH')throw Error('Structural writes must never PATCH authored issue bodies');
 if(path.endsWith('/labels/linked-work'))emit({name:'linked-work'});
 else if(path.endsWith('/issues/1/labels')){state.labels=[{name:'linked-work'}];save();emit(state.labels);}
-else if(path.includes('/issues/1/comments?')){
- const page=Number(new URL('https://fixture/'+path).searchParams.get('page')||1),value=state.comments.slice((page-1)*100,page*100);
- if(args.includes('-i'))process.stdout.write('HTTP/2.0 200 OK\\r\\nETag: "fixture-'+state.comments.length+'-'+page+'"\\r\\n\\r\\n');emit(value);
-}else if(path.endsWith('/issues/1/comments')){
+else if(path.endsWith('/issues/1/comments')){
  if(state.interleave){state.body='Author edited between the structure read and append.';state.interleave=false;}
  const id=String(++state.next);state.comments.push({id,body:payload.body});save();emit({id});
 }else if(path.endsWith('/issues/1'))emit({number:1,html_url:'https://github.com/team/server/issues/1',body:state.body,labels:state.labels,comments:state.comments.length,updated_at:String(state.comments.length)});
@@ -204,6 +203,32 @@ if(method!=='GET')save();
         { mode: 0o755 },
     );
     vi.stubEnv('GH_PATH', fake);
+    vi.stubEnv('GH_TOKEN', '');
+    vi.stubEnv('GITHUB_TOKEN', '');
+
+    const commentRequests: { url: string; ifNoneMatch?: string }[] = [];
+
+    vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+
+        if (url.origin !== 'https://api.github.com' || !url.pathname.endsWith('/issues/1/comments'))
+            throw Error(`Unexpected fetch ${url.href}`);
+
+        const current = JSON.parse(readFileSync(state, 'utf8')) as { comments: { id: string; body: string }[] };
+        const page = Number(url.searchParams.get('page') || 1);
+        const value = current.comments.slice((page - 1) * 100, page * 100);
+        const etag = `"fixture-${current.comments.length}-${page}"`;
+        const ifNoneMatch = (init?.headers as Record<string, string> | undefined)?.['If-None-Match'];
+
+        commentRequests.push({ url: url.href, ifNoneMatch });
+
+        if (ifNoneMatch === etag) return new Response(null, { status: 304 });
+
+        return new Response(JSON.stringify(value), {
+            status: 200,
+            headers: { 'content-type': 'application/json', etag },
+        });
+    });
 
     const provider = structureProvider();
     const ticket = await provider.read('team/server', 1);
@@ -230,6 +255,14 @@ if(method!=='GET')save();
     const found = await provider.read('team/server', 1);
 
     expect(readTrackerStructure(found.body)).toMatchObject(base);
+
+    // Repeating an unchanged read sends the cached ETag, reuses cached comments on 304, and reads the gh token once.
+    const unchanged = await provider.read('team/server', 1);
+
+    expect(readTrackerStructure(unchanged.body)).toMatchObject(base);
+    expect(commentRequests.some((req) => req.ifNoneMatch === '"fixture-121-2"')).toBe(true);
+    expect(commentRequests.some((req) => req.ifNoneMatch === '"fixture-121-1"')).toBe(true);
+    expect((JSON.parse(readFileSync(state, 'utf8')) as { tokenReads?: number }).tokenReads).toBe(1);
 
     const manifest = {
         root: 'https://github.com/team/server/issues/1',

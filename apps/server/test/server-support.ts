@@ -391,7 +391,11 @@ export async function startBoard(
             cwd: directory ?? new URL('../', import.meta.url),
             // A home of its own keeps a live board's record out of the real one.
             env: {
-                ...Object.fromEntries(Object.entries(testEnv()).filter(([key]) => key !== DATA_DIR_ENV)),
+                ...Object.fromEntries(
+                    Object.entries(testEnv()).filter(
+                        ([key]) => key !== DATA_DIR_ENV && key !== 'GH_TOKEN' && key !== 'GITHUB_TOKEN',
+                    ),
+                ),
                 HOME: dir,
                 BOARD_PORT: port,
                 GH_PATH: new URL('./fake-gh.cjs', import.meta.url).pathname,

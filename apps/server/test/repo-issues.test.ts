@@ -174,3 +174,28 @@ test('in a repository with no factory labels or config, Add item records work lo
 
     assert.deepEqual(writes, []);
 });
+
+test('repeated idle change checks reuse the in-process HTTP client and start no gh api -i processes', async (t) => {
+    const board = await startBoard(
+        t,
+        { repositories: [APPLE], repoIssues: { [APPLE]: [appleIssue(8)] }, localSetups },
+        false,
+        true,
+        { FAST_REFRESH_TICKS: '1' },
+    );
+
+    await until(board, (d) => d.fetchedAt !== null);
+    await board.untilCalled((args) => args[0] === 'tick', 4);
+
+    const calls = await board.calls();
+
+    assert.deepEqual(
+        calls.filter((args) => args[0] === 'api' && args[1] === '-i'),
+        [],
+        'conditional reads must not spawn gh api -i',
+    );
+    assert.ok(
+        calls.filter((args) => args[0] === 'auth' && args[1] === 'token').length <= 1,
+        'gh auth token runs at most once across idle polls',
+    );
+});

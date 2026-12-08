@@ -1,4 +1,5 @@
 import type { Item, Status } from '@lar-factory/shared';
+import { createGitHubHttpClient } from '@lar-factory/work-records/github-http';
 import assert from 'node:assert/strict';
 import { test } from 'vite-plus/test';
 
@@ -77,22 +78,35 @@ test("a change check lists the issues and PRs updated since, and can't tell once
         updated(7, '2026-10-21T08:09:45Z'),
         updated(5, '2026-10-21T08:00:00Z'),
     ];
-    const gh = fakeGh((args) => `HTTP/2.0 200 OK\r\nEtag: W/"${args.length}"\r\n\r\n${JSON.stringify(page)}`);
-    const issues = repoIssues(REPO, gh.run);
+    const requests: { url: string; ifNoneMatch?: string }[] = [];
+    const httpClient = createGitHubHttpClient({
+        env: { GH_TOKEN: 'test-token' },
+        fetch: async (input, init) => {
+            const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+            const ifNoneMatch = (init?.headers as Record<string, string> | undefined)?.['If-None-Match'];
+
+            requests.push({ url, ifNoneMatch });
+
+            return new Response(JSON.stringify(page), {
+                status: 200,
+                headers: { etag: `W/"${requests.length}"` },
+            });
+        },
+    });
+    const issues = repoIssues(REPO, undefined, httpClient);
 
     assert.deepEqual(
         await issues.changes!(Date.parse('2026-10-21T08:10:00Z')),
         [`https://github.com/${REPO}/pull/9`, `https://github.com/${REPO}/issues/7`],
         'it looks 30 seconds further back, for a clock behind GitHub',
     );
-    assert.deepEqual(gh.calls[0], [
-        'api',
-        '-i',
-        `repos/${REPO}/issues?state=all&sort=updated&direction=desc&per_page=30`,
-    ]);
+    assert.deepEqual(requests[0], {
+        url: `https://api.github.com/repos/${REPO}/issues?state=all&sort=updated&direction=desc&per_page=30`,
+        ifNoneMatch: undefined,
+    });
     page = Array.from({ length: 30 }, (_, i) => updated(i + 1, '2026-10-21T09:00:00Z'));
     assert.equal(await issues.changes!(Date.parse('2026-10-21T08:30:00Z')), null);
-    assert.deepEqual(gh.calls[1]!.slice(2, 4), ['-H', 'If-None-Match: W/"3"'], 'the next check sends the last ETag');
+    assert.equal(requests[1]!.ifNoneMatch, 'W/"1"', 'the next check sends the last ETag');
 });
 
 test('Abandon closes an issue as not planned and reports close failures', async () => {

@@ -108,7 +108,7 @@ export function useBriefReview(
     const [note, setNote] = useState('');
     const [sending, setSending] = useState<'approval' | 'changes' | null>(null);
     const [reinspecting, setReinspecting] = useState<'approval' | 'changes' | null>(null);
-    const [spent, setSpent] = useState<string | null>(null);
+    const [spent, setSpent] = useState(false);
     const [error, setError] = useState<{ message: string; members?: string } | null>(null);
     // Only the latest request's response is shown, so a superseded one never replaces the request ID and digest.
     const latest = useRef(0);
@@ -122,7 +122,7 @@ export function useBriefReview(
 
         if (!target || !key || !members) {
             setReinspecting(null);
-            setSpent(null);
+            setSpent(false);
 
             return setLoaded(null);
         }
@@ -138,7 +138,7 @@ export function useBriefReview(
         setLoading(false);
         setReinspecting(null);
 
-        if (result.approval) setSpent(null);
+        if (result.approval) setSpent(false);
 
         setLoadError(result.error);
         setLoaded(result.approval ? { key, members, approval: result.approval } : null);
@@ -177,7 +177,7 @@ export function useBriefReview(
 
     const approval = loaded && loaded.members === members ? loaded.approval : undefined;
     const busy = sending ?? reinspecting;
-    const held = Boolean(busy || spent !== null);
+    const held = Boolean(busy || spent);
     const ready = !!approval && loaded?.key === key && !loading && !held;
     const text = note.trim();
     const over = text.length - MAX_NOTE;
@@ -203,7 +203,7 @@ export function useBriefReview(
         );
 
         // Spent either way: the actions stay held until a new request loads or the refresh replaces the record.
-        setSpent(approval.requestId);
+        setSpent(true);
         setSending(null);
         setError(result.error ? { message: result.error } : null);
 

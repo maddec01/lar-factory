@@ -312,6 +312,7 @@ const statsSources: StatsSources = {
     settings: t3SettingsPath(),
     rates: usageRatesPath(),
     home: homedir(),
+    cursorCacheDir: boardDataDir(),
 };
 const activityDatabase = createActivityDatabase(statsSources.db);
 const discoverThreadOwners = createThreadOwnerDiscovery(statsSources.db);

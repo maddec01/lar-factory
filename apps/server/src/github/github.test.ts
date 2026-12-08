@@ -1,3 +1,4 @@
+import { getDefaultGitHubHttpClient } from '@lar-factory/shared/github-http';
 import { createGitHubHttpClient } from '@lar-factory/work-records/github-http';
 import { structureProvider } from '@lar-factory/work-records/tracker-sync';
 import assert from 'node:assert/strict';
@@ -9,6 +10,7 @@ import { afterEach, test, vi } from 'vite-plus/test';
 import { createCooldown } from '../tools/cooldown.ts';
 import { lookUpTools, probeGh } from '../tools/tools.ts';
 import {
+    boardGitHubHttpClient,
     getIfChanged,
     ghCooldown,
     graphql,
@@ -193,7 +195,11 @@ process.stdout.write(JSON.stringify({number:1,title:'T',body:'',labels:[{name:'l
 
     await assert.rejects(structureProvider().read('a/b', 1), /HTTP 429/);
     assert.ok(ghCooldown.until() > Date.now(), 'default board structureProvider 429 starts ghCooldown');
+    assert.equal(getDefaultGitHubHttpClient(), boardGitHubHttpClient);
     await assert.rejects(getIfChanged('repos/a/b/issues', undefined), /gh is rate limited/);
+    await assert.rejects(boardGitHubHttpClient.get('repos/a/b/labels'), /gh is rate limited/);
+    await assert.rejects(boardGitHubHttpClient.getWithHeaders('repos/a/b'), /gh is rate limited/);
+    await assert.rejects(boardGitHubHttpClient.getPages('repos/a/b/labels'), /gh is rate limited/);
 });
 
 test('repository role alone never proves token write access', async () => {

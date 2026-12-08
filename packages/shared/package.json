@@ -10,6 +10,7 @@
         "./group-reconciliation": "./src/group-reconciliation.ts",
         "./vocabulary": "./src/vocabulary.ts",
         "./provider-command": "./src/provider-command.ts",
+        "./github-http": "./src/github-http.ts",
         "./azure-safety": "./src/azure-safety.ts",
         "./data-dir": "./src/data-dir.ts",
         "./test/sample.json": "./test/sample.json",

@@ -18,9 +18,11 @@ import type { Item, LinkedPr, PickedTicket, RawItem, RawLinkedPr, Searched, Tick
 import {
     createGitHubHttpClient,
     graphqlRateLimitDetail,
+    type DefaultGitHubHttpClient,
     type GitHubGraphqlOptions,
     type GitHubGraphqlVariables,
     type GitHubHttpClient,
+    type GitHubPagesOptions,
     type Tagged,
 } from '@lar-factory/work-records/github-http';
 import {
@@ -410,36 +412,40 @@ function withGraphqlCooldown(
     };
 }
 
+async function runWithCooldown<T>(cooldown: Cooldown, operation: () => Promise<T>): Promise<T> {
+    cooldown.check();
+
+    try {
+        const answer = await operation();
+
+        cooldown.succeeded();
+
+        return answer;
+    } catch (err) {
+        await cooldown.failed(message(err));
+
+        throw err;
+    }
+}
+
 /** Wraps a GitHub HTTP client's conditional GET method with rate-limit cooldown checks and updates. */
 function withGetIfChangedCooldown(
     client: Pick<GitHubHttpClient, 'getIfChanged'>,
     cooldown: Cooldown = ghCooldown,
 ): Pick<GitHubHttpClient, 'getIfChanged'> {
     return {
-        async getIfChanged<T>(path: string, etag?: string): Promise<Tagged<T> | null> {
-            cooldown.check();
-
-            try {
-                const answer = await client.getIfChanged<T>(path, etag);
-
-                cooldown.succeeded();
-
-                return answer;
-            } catch (err) {
-                await cooldown.failed(message(err));
-
-                throw err;
-            }
-        },
+        getIfChanged: <T>(path: string, etag?: string): Promise<Tagged<T> | null> =>
+            runWithCooldown(cooldown, () => client.getIfChanged<T>(path, etag)),
     };
 }
 
 /** Wraps a GitHub HTTP client with rate-limit cooldown checks and updates. */
-function withCooldown(
-    client: Pick<GitHubHttpClient, 'getIfChanged' | 'graphql'>,
-    cooldown: Cooldown = ghCooldown,
-): Pick<GitHubHttpClient, 'getIfChanged' | 'graphql'> {
+function withCooldown(client: DefaultGitHubHttpClient, cooldown: Cooldown = ghCooldown): DefaultGitHubHttpClient {
     return {
+        get: <T>(path: string) => runWithCooldown(cooldown, () => client.get<T>(path)),
+        getWithHeaders: <T>(path: string) => runWithCooldown(cooldown, () => client.getWithHeaders<T>(path)),
+        getPages: <T>(path: string, options?: GitHubPagesOptions) =>
+            runWithCooldown(cooldown, () => client.getPages<T>(path, options)),
         ...withGetIfChangedCooldown(client, cooldown),
         ...withGraphqlCooldown(client, cooldown),
     };

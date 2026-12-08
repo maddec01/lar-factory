@@ -1,5 +1,5 @@
-// Node-only in-process GitHub HTTP client for read-only REST and GraphQL reads.
-// Reuses one memory-only token so board refreshes and polling start no per-read `gh` processes.
+// Node-only in-process GitHub HTTP client for REST reads/writes and GraphQL reads.
+// Reuses one memory-only token so board refreshes, polling and REST writes start no per-call `gh` processes.
 import { providerCommand } from './provider-command.ts';
 
 const GITHUB_API_ORIGIN = 'https://api.github.com';
@@ -66,6 +66,24 @@ export interface GitHubHttpClient {
      * and fails on HTTP errors or GraphQL `errors` unless `allowPartialData` is set and `data` is present.
      */
     graphql<T>(query: string, variables?: GitHubGraphqlVariables, options?: GitHubGraphqlOptions): Promise<T>;
+    /**
+     * Sends a REST POST request to a GitHub API path pinned to `https://api.github.com`.
+     * Reuses the memory-only token cache, retries once on HTTP 401, rejects 3xx redirects,
+     * accepts HTTP 200, 201 and 204 responses, and returns `undefined` on 204 or empty bodies.
+     */
+    post<T = unknown>(path: string, body?: unknown): Promise<T>;
+    /**
+     * Sends a REST PATCH request to a GitHub API path pinned to `https://api.github.com`.
+     * Reuses the memory-only token cache, retries once on HTTP 401, rejects 3xx redirects,
+     * accepts HTTP 200, 201 and 204 responses, and returns `undefined` on 204 or empty bodies.
+     */
+    patch<T = unknown>(path: string, body?: unknown): Promise<T>;
+    /**
+     * Sends a REST DELETE request to a GitHub API path pinned to `https://api.github.com`.
+     * Reuses the memory-only token cache, retries once on HTTP 401, rejects 3xx redirects,
+     * accepts HTTP 200, 201 and 204 responses, and returns `undefined` on 204 or empty bodies.
+     */
+    delete<T = void>(path: string, body?: unknown): Promise<T>;
     /** Clears any cached in-memory token, e.g. after local `gh` logout or account switch. */
     clearCache(): void;
 }
@@ -469,6 +487,61 @@ export function createGitHubHttpClient(options: GitHubHttpClientOptions = {}): G
         return { response };
     };
 
+    const requestMutation = async (
+        method: 'POST' | 'PATCH' | 'DELETE',
+        url: string,
+        path: string,
+        body: string | undefined,
+        token: string,
+    ): Promise<{ response: Response }> => {
+        const headers: Record<string, string> = {
+            Accept: 'application/vnd.github+json',
+            'X-GitHub-Api-Version': GITHUB_API_VERSION,
+            Authorization: `Bearer ${token}`,
+            'User-Agent': USER_AGENT,
+            ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        };
+        const response = await fetchFn(url, {
+            method,
+            headers,
+            ...(body !== undefined ? { body } : {}),
+            redirect: 'manual',
+            signal: AbortSignal.timeout(timeoutMs),
+        });
+
+        if (response.status >= 300 && response.status < 400) {
+            await response.body?.cancel().catch(() => {});
+
+            throw new Error(`GitHub API ${method} ${path} failed: HTTP ${response.status}: redirects are not allowed`);
+        }
+
+        return { response };
+    };
+
+    const mutate = async <T>(method: 'POST' | 'PATCH' | 'DELETE', path: string, body?: unknown): Promise<T> => {
+        const url = githubApiUrl(path);
+        const serializedBody = body === undefined ? undefined : JSON.stringify(body);
+        const { response } = await withAuthRetry((token) => requestMutation(method, url, path, serializedBody, token));
+
+        if (response.status === 204) {
+            await response.body?.cancel().catch(() => {});
+
+            return undefined as T;
+        }
+
+        if (response.status === 200 || response.status === 201) {
+            const { text } = await readTextWithLimit(response, maxResponseBytes, `GitHub API ${method} ${path}`);
+
+            if (!text.trim()) return undefined as T;
+
+            return parseJson(text) as T;
+        }
+
+        const detail = await responseErrorDetail(response);
+
+        throw new Error(`GitHub API ${method} ${path} failed: HTTP ${response.status}${detail ? `: ${detail}` : ''}`);
+    };
+
     return {
         clearCache,
         async get<T>(path: string): Promise<T> {
@@ -567,6 +640,15 @@ export function createGitHubHttpClient(options: GitHubHttpClientOptions = {}): G
 
             return parsed as T;
         },
+        post<T = unknown>(path: string, body?: unknown): Promise<T> {
+            return mutate<T>('POST', path, body);
+        },
+        patch<T = unknown>(path: string, body?: unknown): Promise<T> {
+            return mutate<T>('PATCH', path, body);
+        },
+        delete<T = void>(path: string, body?: unknown): Promise<T> {
+            return mutate<T>('DELETE', path, body);
+        },
     };
 }
 
@@ -575,7 +657,7 @@ export const defaultGitHubHttpClient = createGitHubHttpClient();
 
 export type DefaultGitHubHttpClient = Pick<
     GitHubHttpClient,
-    'get' | 'getWithHeaders' | 'getPages' | 'getIfChanged' | 'graphql'
+    'get' | 'getWithHeaders' | 'getPages' | 'getIfChanged' | 'graphql' | 'post' | 'patch' | 'delete'
 >;
 
 let sharedDefaultGitHubHttpClient: DefaultGitHubHttpClient = defaultGitHubHttpClient;

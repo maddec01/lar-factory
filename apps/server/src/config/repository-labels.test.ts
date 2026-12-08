@@ -172,7 +172,7 @@ test("renaming an Azure tag updates mappings in the project's other repositories
 
     const az = fakeAz({ items: [], tags: ['old name'] });
     const tracker = {
-        labels: trackerLabels(AZURE, { az: az.run, gh: () => Promise.reject(new Error('gh is not for Azure')) }),
+        labels: trackerLabels(AZURE, { az: az.run }),
         capabilities: trackerCapabilities(AZURE),
     };
     const changed = await changeRepositoryLabels(

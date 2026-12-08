@@ -706,3 +706,139 @@ test('getPages resolves relative Link rel="next" URLs against the final URL afte
         'https://api.github.com/repos/new-owner/new-repo/issues?per_page=1&page=2',
     ]);
 });
+
+test('REST POST, PATCH and DELETE send JSON bodies when present, handle 200/201/204/empty, reject 3xx redirects, retry once on 401, and include HTTP status on errors', async () => {
+    const requests: {
+        url: string;
+        method?: string;
+        headers: Record<string, string>;
+        body?: string;
+        redirect?: string;
+        hasSignal: boolean;
+    }[] = [];
+    const tokens = ['stale-write-token', 'fresh-write-token'];
+    let tokenReads = 0;
+    let parseCalls = 0;
+    const client = createGitHubHttpClient({
+        env: {},
+        readGhToken: async () => `${tokens[tokenReads++]!}\n`,
+        parseJson: (text) => {
+            parseCalls++;
+
+            return JSON.parse(text);
+        },
+        fetch: async (input, init) => {
+            const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+            const headers = (init?.headers ?? {}) as Record<string, string>;
+
+            requests.push({
+                url,
+                method: init?.method,
+                headers,
+                body: typeof init?.body === 'string' ? init.body : undefined,
+                redirect: init?.redirect,
+                hasSignal: init?.signal !== undefined,
+            });
+
+            if (headers.Authorization === 'Bearer stale-write-token')
+                return new Response(JSON.stringify({ message: 'Bad credentials' }), { status: 401 });
+
+            if (init?.method === 'POST' && url.endsWith('/labels'))
+                return new Response(JSON.stringify({ name: 'triage', color: 'ededed' }), { status: 201 });
+
+            if (init?.method === 'PATCH' && url.endsWith('/pulls/12'))
+                return new Response(JSON.stringify({ number: 12, body: 'updated' }), { status: 200 });
+
+            if (init?.method === 'POST' && url.endsWith('/empty')) return new Response('', { status: 200 });
+
+            if (init?.method === 'DELETE') return new Response(null, { status: 204 });
+
+            return new Response(JSON.stringify({ message: 'Validation Failed' }), { status: 422 });
+        },
+    });
+
+    // POST triggers 401 refresh and retry once, returns parsed 201 JSON, and caches refreshed token.
+    expect(await client.post('repos/a/b/labels', { name: 'triage', color: 'ededed' })).toEqual({
+        name: 'triage',
+        color: 'ededed',
+    });
+    // PATCH returns parsed 200 JSON.
+    expect(await client.patch('repos/a/b/pulls/12', { body: 'updated' })).toEqual({ number: 12, body: 'updated' });
+    // Empty 200 body skips JSON parsing and returns undefined.
+    expect(await client.post('repos/a/b/empty')).toBeUndefined();
+    // DELETE without body omits Content-Type and skips JSON parsing on 204.
+    expect(await client.delete('repos/a/b/git/refs/heads/topic')).toBeUndefined();
+    expect(tokenReads).toBe(2);
+    expect(parseCalls).toBe(2);
+    expect(requests).toHaveLength(5);
+    expect(requests[0]).toMatchObject({
+        url: 'https://api.github.com/repos/a/b/labels',
+        method: 'POST',
+        redirect: 'manual',
+        hasSignal: true,
+        body: JSON.stringify({ name: 'triage', color: 'ededed' }),
+        headers: {
+            Accept: 'application/vnd.github+json',
+            'Content-Type': 'application/json',
+            'X-GitHub-Api-Version': '2022-11-28',
+            Authorization: 'Bearer stale-write-token',
+            'User-Agent': 'lar-factory',
+        },
+    });
+    expect(requests[1]!.headers.Authorization).toBe('Bearer fresh-write-token');
+    expect(requests[2]).toMatchObject({
+        url: 'https://api.github.com/repos/a/b/pulls/12',
+        method: 'PATCH',
+        body: JSON.stringify({ body: 'updated' }),
+    });
+    expect(requests[2]!.headers['Content-Type']).toBe('application/json');
+    expect(requests[3]!.headers['Content-Type']).toBeUndefined();
+    expect(requests[3]!.body).toBeUndefined();
+    expect(requests[4]).toMatchObject({
+        url: 'https://api.github.com/repos/a/b/git/refs/heads/topic',
+        method: 'DELETE',
+        redirect: 'manual',
+    });
+    expect(requests[4]!.headers['Content-Type']).toBeUndefined();
+    expect(requests[4]!.body).toBeUndefined();
+
+    // Non-2xx error preserves HTTP <status> and response message.
+    await expect(client.post('repos/a/b/invalid', { bad: true })).rejects.toThrow(
+        /GitHub API POST repos\/a\/b\/invalid failed: HTTP 422: Validation Failed/,
+    );
+
+    // 3xx redirects are always rejected on write mutations, even same-origin.
+    let redirectCalls = 0;
+    const redirected = createGitHubHttpClient({
+        env: { GH_TOKEN: 'valid-token' },
+        fetch: async (_input, init) => {
+            redirectCalls++;
+            expect(init?.redirect).toBe('manual');
+
+            return new Response(null, { status: 307, headers: { location: '/repos/a/b/labels' } });
+        },
+    });
+
+    await expect(redirected.post('repos/a/b/labels', { name: 'x' })).rejects.toThrow(
+        /HTTP 307: redirects are not allowed/,
+    );
+    await expect(redirected.patch('repos/a/b/labels/x', { name: 'y' })).rejects.toThrow(
+        /HTTP 307: redirects are not allowed/,
+    );
+    await expect(redirected.delete('repos/a/b/labels/x')).rejects.toThrow(/HTTP 307: redirects are not allowed/);
+    expect(redirectCalls).toBe(3);
+
+    // Rate-limit formatting applies to write mutations too.
+    const rateLimited = createGitHubHttpClient({
+        env: { GH_TOKEN: 'valid-token' },
+        fetch: async () =>
+            new Response(JSON.stringify({ message: 'Slow down' }), {
+                status: 429,
+                headers: { 'retry-after': '60' },
+            }),
+    });
+
+    await expect(rateLimited.patch('repos/a/b/pulls/12', { body: 'x' })).rejects.toThrow(
+        /GitHub API PATCH repos\/a\/b\/pulls\/12 failed: HTTP 429: rate limit exceeded \(Slow down\)/,
+    );
+});

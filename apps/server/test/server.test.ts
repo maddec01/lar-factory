@@ -125,11 +125,10 @@ test('a record shared with an unread thread of another item shows provisionally,
     await board.untilHttpCalled(reads, (await board.httpCalls()).filter(reads).length + 2);
 
     const edits = async () =>
-        (await board.calls()).filter((args) => {
-            const idx = args.indexOf('--method');
-
-            return idx > 0 && args[idx + 1] === 'PATCH';
-        });
+        (await board.httpCalls()).filter(
+            ([kind, url]) =>
+                kind === 'http-patch' && url === 'https://api.github.com/repos/maddec01/lar-factory/pulls/40',
+        );
 
     assert.deepEqual(await edits(), [], 'no provisional figure reaches a PR block');
     writeFileSync(`${db}.execution.json`, JSON.stringify([a, b()]));
@@ -147,10 +146,10 @@ test('a record shared with an unread thread of another item shows provisionally,
     assert.equal((item(settled, 13)!.stats as ItemStats).tokens, 1000);
     await board.untilLogged('updated item stats in https://github.com/maddec01/lar-factory/pull/40');
 
-    const bodyArg = (args: string[]) => String(args[args.indexOf('-f') + 1]);
+    const bodyOf = (entry: string[]) => (JSON.parse(String(entry[2])) as { body: string }).body;
 
-    assert.ok((await edits()).every((args) => !bodyArg(args).includes('1,007') && !bodyArg(args).includes('1.0K')));
-    assert.ok(bodyArg((await edits())[0]!).includes('"tokens":7'));
+    assert.ok((await edits()).every((entry) => !bodyOf(entry).includes('1,007') && !bodyOf(entry).includes('1.0K')));
+    assert.ok(bodyOf((await edits())[0]!).includes('"tokens":7'));
 });
 
 test('a live board records its port for status.sh and removes the record on exit; a sample board records nothing', async (t) => {

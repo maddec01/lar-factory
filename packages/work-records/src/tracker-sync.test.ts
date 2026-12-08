@@ -187,18 +187,7 @@ test('GitHub structural commits append comments, preserve interleaved author edi
 import {readFileSync,writeFileSync,renameSync} from 'node:fs';
 const args=process.argv.slice(2),stateFile=${JSON.stringify(state)},state=JSON.parse(readFileSync(stateFile,'utf8'));
 if(args[0]==='auth'&&args[1]==='token'&&args[2]==='--hostname'&&args[3]==='github.com'){state.tokenReads=(state.tokenReads||0)+1;const next=stateFile+'.'+process.pid;writeFileSync(next,JSON.stringify(state));renameSync(next,stateFile);process.stdout.write('fixture-token\\n');process.exit(0);}
-const path=args.find(arg=>arg.startsWith('repos/')),method=args.includes('--method')?args[args.indexOf('--method')+1]:'GET';
-const payload=args.includes('--input')?JSON.parse(readFileSync(0,'utf8')):undefined;
-const emit=value=>process.stdout.write(JSON.stringify(value)),save=()=>{const next=stateFile+'.'+process.pid;writeFileSync(next,JSON.stringify(state));renameSync(next,stateFile);};
-if(method==='GET')throw Error('Read-only GitHub REST calls must use GitHubHttpClient, not gh api: '+JSON.stringify(args));
-state.writes.push({path,method,payload});
-if(method==='PATCH')throw Error('Structural writes must never PATCH authored issue bodies');
-if(path.endsWith('/issues/1/labels')){state.labels=[{name:'linked-work'}];save();emit(state.labels);}
-else if(path.endsWith('/issues/1/comments')){
- if(state.interleave){state.body='Author edited between the structure read and append.';state.interleave=false;}
- const id=String(++state.next);state.comments.push({id,body:payload.body});save();emit({id});
-}else throw Error('Unexpected fake GitHub call '+JSON.stringify(args));
-save();
+throw Error('GitHub REST calls must use GitHubHttpClient, not gh api: '+JSON.stringify(args));
 `,
         { mode: 0o755 },
     );
@@ -210,6 +199,7 @@ save();
 
     vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
         const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+        const method = (init?.method ?? 'GET').toUpperCase();
 
         if (url.origin !== 'https://api.github.com') throw Error(`Unexpected fetch ${url.href}`);
 
@@ -217,7 +207,47 @@ save();
             body: string;
             labels: { name: string }[];
             comments: { id: string; body: string }[];
+            writes: { path: string; method: string; payload?: unknown }[];
+            next: number;
+            interleave: boolean;
         };
+
+        if (method !== 'GET') {
+            const payload = typeof init?.body === 'string' ? (JSON.parse(init.body) as { body?: string }) : undefined;
+
+            current.writes.push({ path: url.pathname.slice(1), method, payload });
+
+            if (method === 'PATCH') throw Error('Structural writes must never PATCH authored issue bodies');
+
+            if (url.pathname.endsWith('/issues/1/labels')) {
+                current.labels = [{ name: 'linked-work' }];
+                writeFileSync(state, JSON.stringify(current));
+
+                return new Response(JSON.stringify(current.labels), {
+                    status: 200,
+                    headers: { 'content-type': 'application/json' },
+                });
+            }
+
+            if (url.pathname.endsWith('/issues/1/comments')) {
+                if (current.interleave) {
+                    current.body = 'Author edited between the structure read and append.';
+                    current.interleave = false;
+                }
+
+                const id = String(++current.next);
+
+                current.comments.push({ id, body: payload?.body ?? '' });
+                writeFileSync(state, JSON.stringify(current));
+
+                return new Response(JSON.stringify({ id }), {
+                    status: 201,
+                    headers: { 'content-type': 'application/json' },
+                });
+            }
+
+            throw Error(`Unexpected ${method} fetch ${url.href}`);
+        }
 
         if (url.pathname.endsWith('/labels/linked-work'))
             return new Response(JSON.stringify({ name: 'linked-work' }), {
@@ -451,12 +481,11 @@ test('the existing create transport sends GitHub options and Azure Bug HTML with
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 const args=process.argv.slice(2), value=flag=>args[args.indexOf(flag)+1];
-if(args[0]==='api') {
- const input=JSON.parse(readFileSync(0,'utf8'));
+if(args[0]==='auth' && args[1]==='token') {
  assert.equal(value('--hostname'),'github.com');
- assert.equal(value('--method'),'POST');
- assert.deepEqual(input,{title:'Failure',body:'## Steps',labels:['backend'],type:'Bug',assignees:['writer'],milestone:12});
- process.stdout.write(JSON.stringify({number:8,title:input.title,body:input.body,updated_at:'1'}));
+ process.stdout.write('create-test-token\\n');
+} else if(args[0]==='api') {
+ throw new Error('GitHub create must use GitHubHttpClient, not gh api');
 } else {
  assert.equal(value('--http-method'),'POST');
  const patch=JSON.parse(readFileSync(value('--in-file'),'utf8'));
@@ -476,8 +505,32 @@ if(args[0]==='api') {
     );
     vi.stubEnv('GH_HOST', 'ghe.example.com');
     vi.stubEnv('GH_PATH', cli);
+    vi.stubEnv('GH_TOKEN', '');
+    vi.stubEnv('GITHUB_TOKEN', '');
     vi.stubEnv('AZ_PATH', cli);
     vi.stubEnv('LAR_FACTORY_AZURE_READ_ONLY', '');
+    vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+
+        expect(url).toBe('https://api.github.com/repos/example/source/issues');
+        expect(init?.method).toBe('POST');
+
+        const body = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as Record<string, unknown>;
+
+        expect(body).toEqual({
+            title: 'Failure',
+            body: '## Steps',
+            labels: ['backend'],
+            type: 'Bug',
+            assignees: ['writer'],
+            milestone: 12,
+        });
+
+        return new Response(JSON.stringify({ number: 8, title: body.title, body: body.body, updated_at: '1' }), {
+            status: 201,
+            headers: { 'content-type': 'application/json' },
+        });
+    });
 
     const provider = structureProvider();
 
@@ -619,4 +672,109 @@ test('structureProvider routes find, readComment, and label checks through injec
     expect(comment).toBe('chunk-body');
     expect(getPaths).toEqual(['repos/team/server/issues/comments/55']);
     await expect(provider.read('team/server', 99)).rejects.toThrow('HTTP 500: boom');
+});
+
+test('structureProvider routes GitHub POST and PATCH mutations through httpClient and ignores 422 on structural label create', async () => {
+    const { writeTrackerStructure } = await import('@lar-factory/shared');
+    const writes: { method: string; path: string; body?: unknown }[] = [];
+    const provider = structureProvider({
+        httpClient: {
+            async get<T>(path: string) {
+                if (path === 'repos/team/server/labels/linked-work')
+                    throw new Error(`GitHub API GET ${path} failed: HTTP 404: Not Found`);
+
+                return {
+                    number: 7,
+                    title: 'Old title',
+                    body: 'Old body',
+                    labels: [],
+                    state: 'open',
+                    assignees: [],
+                    updated_at: '1',
+                } as unknown as T;
+            },
+            async post<T>(path: string, body?: unknown) {
+                writes.push({ method: 'POST', path, body });
+
+                if (path === 'repos/team/server/labels')
+                    throw new Error(`GitHub API POST ${path} failed: HTTP 422: already_exists`);
+
+                if (path === 'repos/team/server/issues')
+                    return { number: 8, title: 'Created', body: 'Body', labels: [], updated_at: '1' } as unknown as T;
+
+                if (path.endsWith('/comments')) return { id: 99 } as unknown as T;
+
+                return [] as unknown as T;
+            },
+            async patch<T>(path: string, body?: unknown) {
+                writes.push({ method: 'PATCH', path, body });
+
+                return {
+                    number: 7,
+                    title: (body as { title?: string })?.title ?? 'Old title',
+                    body: (body as { body?: string })?.body ?? 'Old body',
+                    labels: [],
+                    updated_at: '2',
+                } as unknown as T;
+            },
+        },
+    });
+
+    const created = await provider.create('team/server', 'Created', 'Body', 'Bug', undefined, {
+        labels: ['triage'],
+        assignee: 'alice',
+        milestone: '3',
+    });
+
+    expect(created.number).toBe(8);
+
+    const commentId = await provider.comment(created, 'chunk');
+
+    expect(commentId).toBe('99');
+
+    const ticket = { repository: 'team/server', number: 7, title: 'Old title', body: 'Old body', version: '1' };
+
+    expect((await provider.replaceTitle!(ticket, 'New title')).title).toBe('New title');
+    expect((await provider.replaceSpec!(ticket, 'New body')).body).toBe('New body');
+
+    const structure = {
+        version: 1 as const,
+        kind: 'concept' as const,
+        identity: '11111111-1111-4111-8111-111111111111',
+        repository: 'team/server',
+    };
+
+    await provider.replace(ticket, writeTrackerStructure(ticket.body, structure));
+    expect(writes).toEqual([
+        {
+            method: 'POST',
+            path: 'repos/team/server/issues',
+            body: {
+                title: 'Created',
+                body: 'Body',
+                type: 'Bug',
+                labels: ['triage'],
+                assignees: ['alice'],
+                milestone: 3,
+            },
+        },
+        { method: 'POST', path: 'repos/team/server/issues/8/comments', body: { body: 'chunk' } },
+        { method: 'PATCH', path: 'repos/team/server/issues/7', body: { title: 'New title' } },
+        { method: 'PATCH', path: 'repos/team/server/issues/7', body: { body: 'New body' } },
+        {
+            method: 'POST',
+            path: 'repos/team/server/labels',
+            body: {
+                name: 'linked-work',
+                color: '6F42C1',
+                description: 'Concept and cross-repository relationships',
+            },
+        },
+        { method: 'POST', path: 'repos/team/server/issues/7/labels', body: { labels: ['linked-work'] } },
+        {
+            method: 'POST',
+            path: 'repos/team/server/issues/7/comments',
+            body: { body: writeTrackerStructure('', structure).trim() },
+        },
+    ]);
 });

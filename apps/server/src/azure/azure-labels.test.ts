@@ -10,12 +10,7 @@ function azure(items: WorkItem[], tags: string[] = [], fail?: (args: string[]) =
 
     return {
         az,
-        labels: trackerLabels(REPO, {
-            az: az.run,
-            gh: async () => {
-                throw new Error('gh is not for an Azure repository');
-            },
-        }),
+        labels: trackerLabels(REPO, { az: az.run }),
     };
 }
 

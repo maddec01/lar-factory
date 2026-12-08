@@ -85,6 +85,27 @@ writeFileSync(path,JSON.stringify(state));process.stdout.write(JSON.stringify(re
             }
 
             if (url.startsWith('https://api.github.com/repos/')) {
+                const method = (init?.method ?? 'GET').toUpperCase();
+
+                if (method === 'PATCH') {
+                    const body = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as {
+                        body?: string;
+                        title?: string;
+                    };
+
+                    if (body.body !== undefined) current.body = body.body;
+
+                    if (body.title !== undefined) current.title = body.title;
+
+                    current.updated_at = '2';
+                    writeFileSync(state, JSON.stringify(current));
+
+                    return new Response(JSON.stringify(current), {
+                        status: 200,
+                        headers: { 'content-type': 'application/json' },
+                    });
+                }
+
                 httpGets.push(url);
 
                 const payload = url.includes('/collaborators/') ? { permission: current.permission } : current;
@@ -136,10 +157,8 @@ test('GitHub reads body and title editor permissions, and a Spec write patches t
     });
 
     const apiCalls = f.calls().filter((args) => args[0] === 'api');
-    const readSpecApiCalls = apiCalls.filter((args) => !args.includes('PATCH'));
 
-    expect(readSpecApiCalls).toEqual([]);
-    expect(apiCalls.filter((args) => args.includes('PATCH'))).toHaveLength(1);
+    expect(apiCalls).toEqual([]);
     expect(f.httpGets()).toContain('https://api.github.com/repos/example/widget/issues/7');
     expect(f.httpGets()).toContain('https://api.github.com/repos/example/widget/collaborators/member/permission');
 });

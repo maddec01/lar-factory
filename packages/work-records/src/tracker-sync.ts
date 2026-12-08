@@ -99,9 +99,9 @@ export function clearGithubCommentCache(): void {
     githubCommentPages.clear();
 }
 
-/** Local CLI login transport, with Azure safety enforced in providerCommand before execution. */
+/** Local HTTP/CLI login transport, with Azure safety enforced in providerCommand before execution. */
 export function structureProvider(options?: {
-    httpClient?: Partial<Pick<GitHubHttpClient, 'get' | 'getPages' | 'getIfChanged' | 'graphql'>>;
+    httpClient?: Partial<Pick<GitHubHttpClient, 'get' | 'getPages' | 'getIfChanged' | 'graphql' | 'post' | 'patch'>>;
 }): StructureProvider {
     const defaultClient = getDefaultGitHubHttpClient();
     const restGet = <T>(path: string): Promise<T> =>
@@ -115,22 +115,14 @@ export function structureProvider(options?: {
     const graphqlClient: Pick<GitHubHttpClient, 'graphql'> = options?.httpClient?.graphql
         ? { graphql: options.httpClient.graphql.bind(options.httpClient) }
         : defaultClient;
-    const github = async (path: string, method: 'POST' | 'PATCH', body?: unknown) =>
-        JSON.parse(
-            await providerCommand(
-                'gh',
-                [
-                    'api',
-                    '--hostname',
-                    'github.com',
-                    path,
-                    '--method',
-                    method,
-                    ...(body === undefined ? [] : ['--input', '-']),
-                ],
-                body === undefined ? undefined : JSON.stringify(body),
-            ),
-        ) as Record<string, unknown>;
+    const github = (path: string, method: 'POST' | 'PATCH', body?: unknown): Promise<Record<string, unknown>> =>
+        method === 'POST'
+            ? options?.httpClient?.post
+                ? options.httpClient.post<Record<string, unknown>>(path, body)
+                : defaultClient.post<Record<string, unknown>>(path, body)
+            : options?.httpClient?.patch
+              ? options.httpClient.patch<Record<string, unknown>>(path, body)
+              : defaultClient.patch<Record<string, unknown>>(path, body);
     const pageCache = githubCommentPages;
     const commentPage = async (path: string): Promise<{ body: string }[]> => {
         const cacheKey = `${process.env.GH_PATH ?? 'gh'}:${path}`;

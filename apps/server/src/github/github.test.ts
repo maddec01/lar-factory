@@ -224,6 +224,9 @@ process.exit(1);
     await assert.rejects(boardGitHubHttpClient.get('repos/a/b/labels'), /gh is rate limited/);
     await assert.rejects(boardGitHubHttpClient.getWithHeaders('repos/a/b'), /gh is rate limited/);
     await assert.rejects(boardGitHubHttpClient.getPages('repos/a/b/labels'), /gh is rate limited/);
+    await assert.rejects(boardGitHubHttpClient.post('repos/a/b/labels', { name: 'x' }), /gh is rate limited/);
+    await assert.rejects(boardGitHubHttpClient.patch('repos/a/b/pulls/1', { body: 'x' }), /gh is rate limited/);
+    await assert.rejects(boardGitHubHttpClient.delete('repos/a/b/labels/x'), /gh is rate limited/);
 });
 
 test('repository role alone never proves token write access', async () => {

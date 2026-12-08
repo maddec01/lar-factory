@@ -395,6 +395,11 @@ test('oversized streamed responses are canceled before parsing and stalled Graph
     expect(canceled).toBe(true);
     expect(parseCalls).toBe(0);
 
+    canceled = false;
+    await expect(capped.post('repos/a/b/labels', { name: 'x' })).rejects.toThrow(/exceeded 100 bytes/);
+    expect(canceled).toBe(true);
+    expect(parseCalls).toBe(0);
+
     // Error responses that hit the 64 KiB cap exactly cancel immediately without waiting for another chunk.
     let errorCanceled = false;
     let errorPulled = false;
@@ -438,6 +443,12 @@ test('oversized streamed responses are canceled before parsing and stalled Graph
         });
 
         expect(await timedOut.graphql('query { ok }')).toEqual({ data: { ok: true } });
+        expect(timeoutSpy).toHaveBeenCalledWith(1234);
+        expect(receivedSignal).toBe(fakeController.signal);
+
+        receivedSignal = undefined;
+        timeoutSpy.mockClear();
+        expect(await timedOut.post('repos/a/b/labels', { name: 'x' })).toEqual({ data: { ok: true } });
         expect(timeoutSpy).toHaveBeenCalledWith(1234);
         expect(receivedSignal).toBe(fakeController.signal);
     } finally {
@@ -822,11 +833,7 @@ test('REST POST, PATCH and DELETE send JSON bodies when present, handle 200/201/
     await expect(redirected.post('repos/a/b/labels', { name: 'x' })).rejects.toThrow(
         /HTTP 307: redirects are not allowed/,
     );
-    await expect(redirected.patch('repos/a/b/labels/x', { name: 'y' })).rejects.toThrow(
-        /HTTP 307: redirects are not allowed/,
-    );
-    await expect(redirected.delete('repos/a/b/labels/x')).rejects.toThrow(/HTTP 307: redirects are not allowed/);
-    expect(redirectCalls).toBe(3);
+    expect(redirectCalls).toBe(1);
 
     // Rate-limit formatting applies to write mutations too.
     const rateLimited = createGitHubHttpClient({

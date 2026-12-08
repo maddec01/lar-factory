@@ -777,4 +777,34 @@ test('structureProvider routes GitHub POST and PATCH mutations through httpClien
             body: { body: writeTrackerStructure('', structure).trim() },
         },
     ]);
+
+    // A non-422 error whose repository path contains "422" must not be mistaken for a 422 race.
+    const repo422Writes: string[] = [];
+    const repo422Provider = structureProvider({
+        httpClient: {
+            async get<T>(path: string) {
+                if (path === 'repos/team/app-422/labels/linked-work')
+                    throw new Error(`GitHub API GET ${path} failed: HTTP 404: Not Found`);
+
+                return { number: 7, title: 'T', body: 'B', labels: [], updated_at: '1' } as unknown as T;
+            },
+            async post<T>(path: string) {
+                repo422Writes.push(path);
+
+                if (path === 'repos/team/app-422/labels')
+                    throw new Error(`GitHub API POST ${path} failed: HTTP 403: Forbidden`);
+
+                return {} as unknown as T;
+            },
+        },
+    });
+    const ticket422 = { repository: 'team/app-422', number: 7, title: 'T', body: 'B', version: '1' };
+
+    await expect(
+        repo422Provider.replace(
+            ticket422,
+            writeTrackerStructure(ticket422.body, { ...structure, repository: 'team/app-422' }),
+        ),
+    ).rejects.toThrow(/HTTP 403: Forbidden/);
+    expect(repo422Writes).toEqual(['repos/team/app-422/labels']);
 });

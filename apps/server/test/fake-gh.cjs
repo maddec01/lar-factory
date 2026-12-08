@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 // Test-only GitHub transport. Never contacts GitHub.
 const fs = require('node:fs');
-const { dirname } = require('node:path');
 const args = process.argv.slice(2);
 const options = JSON.parse(fs.readFileSync(process.env.FAKE_GH_STATE, 'utf8'));
 
@@ -83,123 +82,17 @@ const main = async () => {
         return;
     }
 
-    // A ticket's labels, by the REST calls item details makes: later reads see the change, like GitHub.
-    const ticketLabels =
+    // Migrated GitHub REST mutations must use the in-process HTTP client, never `gh api`.
+    const migratedRestApi =
         args[0] === 'api' &&
         args[1] === '--method' &&
-        /^repos\/([\w.-]+\/[\w.-]+)\/issues\/(\d+)\/labels(?:\/([^/]+))?$/.exec(args[3]);
-
-    if (ticketLabels) {
-        if (options.fail === 'ticket-labels') {
-            process.stderr.write('HTTP 403: Resource not accessible by integration');
-            process.exitCode = 1;
-
-            return;
-        }
-
-        const content = (options.repoIssues?.[ticketLabels[1]] ?? []).find(
-            (c) => c?.number === Number(ticketLabels[2]),
+        (['POST', 'PATCH', 'DELETE'].includes(args[2]) || args[2] === 'GET') &&
+        /^repos\/[\w.-]+\/[\w.-]+\/(?:issues\/\d+(?:\/labels(?:\/[^/]+)?)?|labels(?:\/[^/]+)?|pulls\/\d+|git\/refs\/heads\/.+)$/.test(
+            args[3] ?? '',
         );
 
-        if (content) {
-            const added = args[2] === 'POST' ? JSON.parse(fs.readFileSync(0, 'utf8')).labels : [];
-            const removed = ticketLabels[3] ? decodeURIComponent(ticketLabels[3]) : null;
-
-            content.labels.nodes = [
-                ...content.labels.nodes.filter((l) => l.name !== removed),
-                ...added.map((name) => ({ name })),
-            ];
-            fs.writeFileSync(process.env.FAKE_GH_STATE, JSON.stringify(options));
-        }
-
-        return output([]);
-    }
-
-    // A ticket's labels and type as a kind change reads them, and its type as that change writes it.
-    const ticketRead =
-        args[0] === 'api' && args[1] === '--method' && /^repos\/([\w.-]+\/[\w.-]+)\/issues\/(\d+)$/.exec(args[3]);
-
-    if (ticketRead && ['GET', 'PATCH'].includes(args[2])) {
-        const content = (options.repoIssues?.[ticketRead[1]] ?? []).find((c) => c?.number === Number(ticketRead[2]));
-
-        if (content && args[2] === 'PATCH') {
-            if (options.fail === 'ticket-type') {
-                process.stderr.write('HTTP 403: Resource not accessible by integration');
-                process.exitCode = 1;
-
-                return;
-            }
-
-            content.issueType = { name: JSON.parse(fs.readFileSync(0, 'utf8')).type };
-            fs.writeFileSync(process.env.FAKE_GH_STATE, JSON.stringify(options));
-        }
-
-        return output({
-            number: Number(ticketRead[2]),
-            labels: content?.labels.nodes ?? [],
-            type: content?.issueType ?? null,
-        });
-    }
-
-    // Vocabulary fixtures answer only metadata discovery and explicitly saved new labels.
-    const vocabularyPath =
-        args[0] === 'api' &&
-        args.find((arg) => /^repos\/[\w.-]+\/[\w.-]+(?:\/(?:labels\?per_page=100|labels|issue-types))?$/.test(arg));
-
-    if (options.vocabulary && vocabularyPath && args.includes('--method')) {
-        const vocabulary = options.vocabulary;
-        const method = args[args.indexOf('--method') + 1];
-
-        if (method === 'GET') {
-            if (vocabulary.readFails) {
-                process.stderr.write('HTTP 403: Metadata read refused');
-                process.exitCode = 1;
-
-                return;
-            }
-
-            if (vocabularyPath.includes('/labels')) return output([vocabulary.labels.map((name) => ({ name }))]);
-
-            if (vocabularyPath.endsWith('/issue-types')) return output([vocabulary.types.map((name) => ({ name }))]);
-
-            return output([{ owner: { type: 'Organization' } }]);
-        }
-
-        if (method === 'POST' && vocabularyPath.endsWith('/labels')) {
-            if (vocabulary.failCreate) {
-                process.stderr.write('HTTP 403: Label creation refused');
-                process.exitCode = 1;
-
-                return;
-            }
-
-            const { name } = JSON.parse(fs.readFileSync(0, 'utf8'));
-
-            vocabulary.labels.push(name);
-            fs.writeFileSync(process.env.FAKE_GH_STATE, JSON.stringify(options));
-
-            return output({ name });
-        }
-
-        throw new Error('Unexpected vocabulary write');
-    }
-
-    // A vocabulary fixture's label renamed or deleted by name.
-    const labelWrite =
-        options.vocabulary &&
-        args[0] === 'api' &&
-        ['PATCH', 'DELETE'].includes(args[2]) &&
-        /^repos\/[\w.-]+\/[\w.-]+\/labels\/([^/]+)$/.exec(args[3]);
-
-    if (labelWrite) {
-        const { labels } = options.vocabulary;
-        const at = labels.indexOf(decodeURIComponent(labelWrite[1]));
-        const name = args[2] === 'PATCH' ? JSON.parse(fs.readFileSync(0, 'utf8')).new_name : null;
-
-        labels.splice(at, 1, ...(name ? [name] : []));
-        fs.writeFileSync(process.env.FAKE_GH_STATE, JSON.stringify(options));
-
-        return name ? output({ name }) : undefined;
+    if (migratedRestApi) {
+        throw new Error(`Unexpected gh api ${args[2]} ${args[3]} call; GitHub REST calls must use GitHubHttpClient`);
     }
 
     // Repository configuration reads are forbidden. Keep this sentinel to catch regressions.
@@ -427,60 +320,8 @@ const main = async () => {
     // Deletes leave options.items alone, like a GitHub read that still lags behind.
     if (args[0] === 'issue' && args[1] === 'close') return;
 
-    if (args[0] === 'api' && args[2] === 'PATCH') {
-        if (options.prEditHold)
-            await new Promise((resolve) => {
-                const ready = () => {
-                    if (fs.existsSync(options.prEditHold)) {
-                        watcher.close();
-                        resolve();
-                    }
-                };
-                const watcher = fs.watch(dirname(options.prEditHold), ready);
-
-                ready();
-            });
-
-        if (options.fail === 'pr-edit') {
-            process.stderr.write('HTTP 502: Bad Gateway');
-            process.exitCode = 1;
-
-            return;
-        }
-
-        // Later reads see the new body, like GitHub.
-        const url = `https://github.com/${args[3].slice('repos/'.length).replace('/pulls/', '/pull/')}`;
-        const body = args[args.indexOf('-f') + 1].slice('body='.length);
-
-        for (const item of Object.values(options.repoIssues ?? {}).flat()) {
-            for (const pr of item.closedByPullRequestsReferences?.nodes ?? []) if (pr.url === url) pr.body = body;
-        }
-
-        if (options.liveBodies?.[url] !== undefined) options.liveBodies[url] = body;
-
-        fs.writeFileSync(process.env.FAKE_GH_STATE, JSON.stringify(options));
-
-        return output({});
-    }
-
-    if (
-        args[0] === 'api' &&
-        args[1] === '--method' &&
-        args[2] === 'POST' &&
-        /^repos\/[\w.-]+\/[\w.-]+\/issues$/.test(args[3] ?? '')
-    ) {
-        const repo = args[3].slice('repos/'.length, -'/issues'.length);
-
-        return output({
-            number: 900001,
-            node_id: 'I_900001',
-            html_url: `https://github.com/${repo}/issues/900001`,
-            updated_at: '2026-10-21T10:00:00Z',
-        });
-    }
-
     if (args[0] === 'api') {
-        throw new Error(`Unexpected gh api call (${args.join(' ')}); read-only REST calls must use the HTTP client`);
+        throw new Error(`Unexpected gh api call (${args.join(' ')}); GitHub REST calls must use the HTTP client`);
     }
 
     throw new Error('Unexpected fake gh command');

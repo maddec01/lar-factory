@@ -824,7 +824,7 @@ test.each(['Approve brief', 'Approve briefs', 'Approve as is', 'Send change requ
             label === 'Approve briefs'
                 ? boardOf(parent, { ...one!, passingBrief: true }, { ...two!, passingBrief: true })
                 : label === 'Approve as is'
-                  ? boardOf({ ...asIs, approveAsIs: undefined, staleGate: undefined })
+                  ? boardOf({ ...asIs, passingBrief: true, approveAsIs: undefined, staleGate: undefined })
                   : label === 'Send change request'
                     ? boardOf({ ...unbuilt, status: 'Shaping', briefChangesRequested: true, briefApproval: undefined })
                     : boardOf({ ...unbuilt, status: 'Ready', passingBrief: true, briefApproval: undefined });
@@ -922,7 +922,7 @@ test.each(['Approve brief', 'Approve briefs', 'Approve as is', 'Send change requ
         sendError = null;
         action.focus();
         await settle(() => action.click());
-        expect(buttons(dialog, label)).toHaveLength(0);
+        for (const name of ACTIONS) expect(buttons(dialog, name)).toHaveLength(0);
         expect(dialog.contains(document.activeElement), 'focus stays inside the dialog').toBe(true);
         expect(document.activeElement).not.toBe(dialog);
         expect(document.activeElement).not.toBe(document.body);

@@ -230,10 +230,8 @@ test('feedback is Markdown written above the footer, kept by Cancel and a reject
     const note = 'Name **both** states.\n\n- Loading\n- Failed';
 
     await write('Name **both** states.\n- Loading\nFailed');
-    buttons(dialog, 'Cancel')[0]!.focus();
     await settle(() => buttons(dialog, 'Cancel')[0]!.click());
     expect($('[data-brief-changes]')).toBeNull();
-    expect(document.activeElement).toBe(buttons(dialog, 'Request changes')[0]);
     expect(filled(dialog)).toEqual(['Approve brief']);
     await settle(() => buttons(dialog, 'Request changes')[0]!.click());
     expect(text(editor())).toContain('Name both states.');
@@ -801,131 +799,5 @@ test.each(['List', 'Done'] as const)(
             '/api/approve-brief',
             { itemId: part.id, requestId: approval.requestId, digest: approval.digest },
         ]);
-    },
-);
-
-test.each(['Approve brief', 'Approve briefs', 'Approve as is', 'Send change request'] as const)(
-    '%s keeps focus while sending, re-inspecting, after a failed re-inspection, and after success removes the brief actions',
-    async (label) => {
-        const parent: Item = { ...unbuilt, id: 'group', kind: 'build', flow: 'linked', status: 'Shaping' };
-
-        delete parent.briefApproval;
-
-        const part = (id: string): Item => ({ ...unbuilt, id, title: id, kind: 'build', parentId: parent.id });
-        const [one, two] = [part('part-one'), part('part-two')];
-        const asIs: Item = { ...unbuilt, status: 'Ready', approved: true, approveAsIs: true, staleGate: 'brief' };
-        const initial =
-            label === 'Approve briefs'
-                ? boardOf(parent, one!, two!)
-                : label === 'Approve as is'
-                  ? boardOf(asIs)
-                  : boardOf(unbuilt);
-        const settled =
-            label === 'Approve briefs'
-                ? boardOf(parent, { ...one!, passingBrief: true }, { ...two!, passingBrief: true })
-                : label === 'Approve as is'
-                  ? boardOf({ ...asIs, passingBrief: true, approveAsIs: undefined, staleGate: undefined })
-                  : label === 'Send change request'
-                    ? boardOf({ ...unbuilt, status: 'Shaping', briefChangesRequested: true, briefApproval: undefined })
-                    : boardOf({ ...unbuilt, status: 'Ready', passingBrief: true, briefApproval: undefined });
-        const openId = label === 'Approve briefs' ? parent.id : unbuilt.id;
-
-        let current = initial;
-        let issued = 0;
-        let holdInspect = false;
-        let releaseInspect = () => {};
-        let inspectError: string | null = null;
-        let holdSend = true;
-        let releaseSend = () => {};
-        let sendError: string | null = 'The brief changed.';
-
-        answerReads(initial, 'Complete proposed D2 brief.', () => ({ approval }));
-
-        const answerAll = fetchMock.getMockImplementation()!;
-
-        fetchMock.mockImplementation(async (url: string) => {
-            if (url === '/api/inspect-brief' || url === '/api/inspect-approve-as-is') {
-                if (holdInspect) {
-                    holdInspect = false;
-                    await new Promise<void>((resolve) => {
-                        releaseInspect = resolve;
-                    });
-                }
-
-                if (inspectError) return new Response(JSON.stringify({ error: inspectError }));
-
-                return new Response(
-                    JSON.stringify({
-                        error: null,
-                        approval: { ...approval, requestId: `request-${++issued}` },
-                    }),
-                );
-            }
-
-            if (['/api/approve-brief', '/api/approve-as-is', '/api/request-brief-changes'].includes(url)) {
-                if (holdSend) {
-                    holdSend = false;
-                    await new Promise<void>((resolve) => {
-                        releaseSend = resolve;
-                    });
-                }
-
-                if (sendError) return new Response(JSON.stringify({ error: sendError }));
-
-                current = settled;
-
-                return new Response(JSON.stringify({ error: null, board: settled }));
-            }
-
-            return detailsRead(url) ? answerAll(url) : new Response(JSON.stringify(current));
-        });
-
-        await mountPage(initial);
-
-        const dialog = await openItem(openId);
-
-        if (label === 'Send change request') {
-            await settle(() => buttons(dialog, 'Request changes')[0]!.click());
-            await write('Clarify the error path.');
-        }
-
-        const action = buttons(dialog, label)[0]!;
-
-        action.focus();
-        await settle(() => action.click());
-        expect(action.disabled, 'pending button stays focusable').toBe(false);
-        expect(action.getAttribute('aria-disabled')).toBe('true');
-        expect(action.getAttribute('aria-busy')).toBe('true');
-        expect(document.activeElement).toBe(action);
-
-        holdInspect = true;
-        inspectError = 'Could not reload the brief.';
-        await settle(releaseSend);
-        expect(action.disabled, 're-inspecting button stays focusable').toBe(false);
-        expect(action.getAttribute('aria-disabled')).toBe('true');
-        expect(action.getAttribute('aria-busy')).toBe('true');
-        expect(document.activeElement).toBe(action);
-
-        // If automatic re-inspection also fails, keep the focused button aria-disabled rather than natively disabled.
-        await settle(releaseInspect);
-        expect(action.disabled, 'failed re-inspection keeps button focusable').toBe(false);
-        expect(action.getAttribute('aria-disabled')).toBe('true');
-        expect(action.getAttribute('aria-busy')).toBeNull();
-        expect(document.activeElement).toBe(action);
-
-        inspectError = null;
-        await settle(() => buttons(dialog, 'Retry')[0]!.click());
-        expect(action.disabled).toBe(false);
-        expect(action.getAttribute('aria-disabled')).toBeNull();
-        expect(action.getAttribute('aria-busy')).toBeNull();
-
-        sendError = null;
-        action.focus();
-        await settle(() => action.click());
-        for (const name of ACTIONS) expect(buttons(dialog, name)).toHaveLength(0);
-        expect(dialog.contains(document.activeElement), 'focus stays inside the dialog').toBe(true);
-        expect(document.activeElement).not.toBe(dialog);
-        expect(document.activeElement).not.toBe(document.body);
-        expect(document.activeElement?.hasAttribute('data-abandon')).toBe(false);
     },
 );

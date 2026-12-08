@@ -304,20 +304,17 @@ async function sessionsToRead(
         if (apiKey) cursorApiKeys.push(apiKey);
     }
 
-    const cursorAccounts =
-        cursorApiKeys.length > 0
-            ? await cursorAccountSessions(cursorApiKeys, {
-                  nowMs: now,
-                  retentionStartMs: cursorRetentionStartMs(rows, cursorThreads, now),
-                  stateDir: settings.stateDir,
-                  cacheDir: sources.cursorCacheDir,
-                  sessionIds: cursorSessionIds,
-                  trace,
-                  customFetch: sources.cursorFetch,
-                  background: true,
-                  onRefresh: sources.onCursorRefresh,
-              })
-            : new Map();
+    const cursorAccounts = await cursorAccountSessions(cursorApiKeys, {
+        nowMs: now,
+        retentionStartMs: cursorRetentionStartMs(rows, cursorThreads, now),
+        stateDir: settings.stateDir,
+        cacheDir: sources.cursorCacheDir,
+        sessionIds: cursorSessionIds,
+        trace,
+        customFetch: sources.cursorFetch,
+        background: true,
+        onRefresh: sources.onCursorRefresh,
+    });
     const read = new Set<string>();
     const found = [];
 

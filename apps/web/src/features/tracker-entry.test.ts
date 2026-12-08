@@ -67,10 +67,7 @@ const SCREENS: [string, GuardOptions?][] = [
 const NAMES = /GitHub|Azure DevOps|ICON\.(github|azure)|\.provider\s*[!=]=/;
 
 test.each(SCREENS)('%s names no tracker itself', (file, options = {}) => {
-    let code = readFileSync(new URL(file, import.meta.url), 'utf8').replaceAll(
-        /\/\*[\s\S]*?\*\/|(^|\s)\/\/.*$/gm,
-        '',
-    );
+    let code = readFileSync(new URL(file, import.meta.url), 'utf8').replaceAll(/\/\*[\s\S]*?\*\/|(^|\s)\/\/.*$/gm, '');
 
     for (const pattern of options.excluded ?? []) code = code.replaceAll(pattern, '');
 

@@ -7,7 +7,7 @@ import { memo, useLayoutEffect, useRef, type ReactNode } from 'react';
 
 import { BriefRevision } from './BriefRevision';
 import { approvalAction, type BriefReview, type ShownBriefText } from './useBriefReview';
-import { refocus } from '@/features/notices';
+import { useFocusAfterRemoval } from '@/features/notices';
 import { MarkdownDiagrams } from '@/shared/diagrams/MarkdownDiagrams';
 import { BriefApprovalDetails, BriefBlock, buttonKind, EditorDock, ItemDialogNotices, SectionHeader } from '@/ui/board';
 
@@ -128,10 +128,8 @@ export function BriefChangesEditor({ review, docked }: { review: BriefReview; do
     );
 }
 
-const AFTER_BRIEF_ACTIONS = [
-    '[data-slot="modal-footer"] :is(button:not(:disabled), a[href])',
-    '[data-slot="modal-close"]',
-];
+/** Surviving non-destructive footer controls to try before falling back to the dialog close button. */
+const AFTER_BRIEF_ACTIONS = ['[data-slot="modal-footer"] :is(button:not(:disabled):not([data-abandon]), a[href])'];
 
 /** The review's actions, the footer's last and its one filled button. */
 export function BriefActions({ review }: { review: BriefReview }) {
@@ -154,19 +152,8 @@ function BriefActionButtons({ review }: { review: BriefReview }) {
     }, [composing]);
 
     // When approval or a change request unmounts these actions while one holds focus, move focus to a surviving dialog control.
-    useLayoutEffect(() => {
-        const current = [secondary.current, primary.current].filter((node): node is HTMLButtonElement => node !== null);
-
-        return () => {
-            const active = current.find((node) => node.contains(document.activeElement));
-
-            if (!active) return;
-
-            queueMicrotask(() => {
-                if (!active.isConnected) refocus(AFTER_BRIEF_ACTIONS);
-            });
-        };
-    });
+    useFocusAfterRemoval(secondary, AFTER_BRIEF_ACTIONS);
+    useFocusAfterRemoval(primary, AFTER_BRIEF_ACTIONS);
 
     if (composing)
         return (

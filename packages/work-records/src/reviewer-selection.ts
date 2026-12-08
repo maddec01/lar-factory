@@ -6,7 +6,7 @@ import { matchReviewerTrigger, type ReviewDiff } from './reviewer-rules.ts';
 
 export type { ReviewDiff } from './reviewer-rules.ts';
 
-/** Pure version-1 selection. Include never definitions (the execution resolver intentionally filters them out). */
+/** Pure version-3 selection. Include never definitions (the execution resolver intentionally filters them out). */
 export function selectReviewers(settings: unknown, diff: ReviewDiff, escalations: unknown = []) {
     const parsed = parseFactorySettings(settings);
     const orderedDiff = {
@@ -34,7 +34,7 @@ export function selectReviewers(settings: unknown, diff: ReviewDiff, escalations
                 mode,
                 run,
                 reason: `${match.outcome}: ${match.rule}: ${match.evidence}`,
-                triggerVersion: 1 as const,
+                triggerVersion: 3 as const,
                 ...match,
                 instructions: reviewerInstructions(reviewer),
                 escalation: undefined as ReviewEscalation | undefined,

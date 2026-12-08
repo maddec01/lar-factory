@@ -27,7 +27,7 @@ const customResult = (trigger: ReviewerTrigger, input: ReviewDiff) =>
         (entry) => entry.id === 'custom',
     )!;
 
-describe('version 1 built-in reviewer policies', () => {
+describe('version 3 built-in reviewer policies', () => {
     it('always runs Code, and skips conditional reviewers for an empty or plain documentation diff', () => {
         for (const input of [{ files: [], complete: true }, diff('README.md', 'Improve the explanation.')]) {
             expect(
@@ -35,7 +35,7 @@ describe('version 1 built-in reviewer policies', () => {
                     .filter((entry) => entry.run)
                     .map((entry) => entry.id),
             ).toEqual(['code']);
-            expect(select(input).every((entry) => entry.triggerVersion === 1 && entry.reason.length > 0)).toBe(true);
+            expect(select(input).every((entry) => entry.triggerVersion === 3 && entry.reason.length > 0)).toBe(true);
         }
     });
     it('matches Security by path and by symbol beyond filenames', () => {
@@ -50,11 +50,64 @@ describe('version 1 built-in reviewer policies', () => {
         });
     });
     it('matches UI and Performance paths', () => {
-        expect(axis('ui', diff('ui/Dialog.ts'))).toMatchObject({ run: true, outcome: 'matched', rule: 'ui.path' });
+        for (const path of [
+            'ui/Dialog.ts',
+            'web/app.ts',
+            'src/Card.tsx',
+            'src/Card.jsx',
+            'src/Card.vue',
+            'src/Card.svelte',
+            'src/index.html',
+            'src/theme.css',
+        ])
+            expect(axis('ui', diff(path))).toMatchObject({ run: true, outcome: 'matched', rule: 'ui.path' });
         expect(axis('performance', diff('src/render.ts'))).toMatchObject({
             outcome: 'matched',
             rule: 'performance.path',
         });
+    });
+    it('ignores generic type syntax and angle-bracket placeholders on non-UI paths', () => {
+        const samples = [
+            diff('apps/server/src/github/github.ts', 'export async function load(): Promise<string> { return ""; }'),
+            diff('src/transport.ts', 'const index = new Map<string, Value>();'),
+            diff('src/transport.ts', 'function fetchNodes<T extends object>(input: Set<T>): Promise<T[]>'),
+            diff('apps/server/src/github/github.ts', 'const identity = <A extends object>(value: A): A => value;'),
+            diff('src/status.ts', 'const label = "status-<name>";'),
+            diff('src/status.ts', 'const label = "status-<output>";'),
+            diff('src/unicode.ts', 'type Entry = Café<input>;'),
+        ];
+
+        for (const sample of samples)
+            expect(axis('ui', sample)).toMatchObject({ run: false, outcome: 'unmatched', rule: 'ui.no-signal' });
+    });
+    it('matches HTML element tags and DOM, accessibility, or native UI signals on non-UI paths', () => {
+        const samples = [
+            '<div class="card">',
+            '<button>Save</button>',
+            '<img src="/logo.png" />',
+            '<IMG src="/logo.png">',
+            '<BR>',
+            'const html = \'ID-<img src="/logo.png">\';',
+            'const html = "Status-<br/>Ready";',
+            '</span>',
+            'node.className = "active";',
+            'node.textContent = label;',
+            'node.innerHTML = markup;',
+            'el.setAttribute("aria-label", "Close");',
+            'import SwiftUI',
+            'Text("Hello")',
+            'Button("Save")',
+            'View()',
+            'Composable()',
+            'Widget()',
+        ];
+
+        for (const text of samples)
+            expect(axis('ui', diff('src/helper.ts', text))).toMatchObject({
+                run: true,
+                outcome: 'matched',
+                rule: 'ui.text',
+            });
     });
     it('runs uncertain policies with evidence when the diff is unavailable', () => {
         const input = { files: [], complete: false };

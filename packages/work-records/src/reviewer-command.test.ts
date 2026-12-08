@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vite-plus/test';
 
+import { WorkRecordError } from './database.ts';
 import { writeFactorySettings } from './factory-settings.ts';
 import { readReviewerDiff } from './reviewer-diff.ts';
 import { openWorkRecords, workRecordsPath } from './work-records.ts';
@@ -117,11 +118,20 @@ it('selects through the CLI with saved modes and custom rules, atomically starti
         revisions: [{ revision: 1, text: 'Check callers.' }],
     });
     writeFactorySettings(settings, data);
+    mkdirSync(join(cwd, 'apps/server/src/github'), { recursive: true });
     writeFileSync(join(cwd, 'README.md'), 'fetch(url);\noldCall\n');
+    writeFileSync(
+        join(cwd, 'apps/server/src/github/github.ts'),
+        'export async function load(): Promise<string> { return ""; }\n',
+    );
 
     const base = commit();
 
     writeFileSync(join(cwd, 'README.md'), 'fetch(url);\nnewCall\n');
+    writeFileSync(
+        join(cwd, 'apps/server/src/github/github.ts'),
+        'export async function load<T extends object>(): Promise<Map<string, T>> { return new Map(); }\n',
+    );
 
     const head = commit();
 
@@ -158,11 +168,16 @@ it('selects through the CLI with saved modes and custom rules, atomically starti
         head,
         root: realpathSync(cwd),
         complete: true,
-        triggerVersion: 1,
+        triggerVersion: 3,
     });
     expect(
         selection.reviewers.filter((entry: { run: boolean }) => entry.run).map((entry: { id: string }) => entry.id),
     ).toEqual(['compatibility']);
+    expect(selection.reviewers.find((entry: { id: string }) => entry.id === 'ui')).toMatchObject({
+        run: false,
+        outcome: 'unmatched',
+        rule: 'ui.no-signal',
+    });
 
     const reopened = await openWorkRecords(workRecordsPath(data));
 
@@ -237,7 +252,7 @@ it.each([false, true])(
             );
         const selection = run('select-reviewers', work.workId, '--base', base, '--head', head);
 
-        expect(selection).toMatchObject({ base: reviewed, head, triggerVersion: 2 });
+        expect(selection).toMatchObject({ base: reviewed, head, triggerVersion: 3 });
         expect(run('select-reviewers', work.workId, '--base', base, '--head', head)).toEqual(selection);
         expect(selection.reviewers.filter((r: { run: boolean }) => r.run).map((r: { id: string }) => r.id)).toEqual([
             'code',
@@ -297,10 +312,79 @@ it.each([false, true])(
         expect(saved.reviewers.find((r: { axis: string }) => r.axis === 'ui')).toMatchObject({
             verdict: 'skipped',
             selection: {
-                triggerVersion: 2,
+                triggerVersion: 3,
                 reason: expect.stringContaining(prFeedback ? 'PR review feedback; delta' : 'Verify rejection; delta'),
             },
         });
     },
     30_000,
 );
+
+it('accepts historical reviewer selections saved under trigger versions 1 and 2', async () => {
+    const data = directory();
+    const records = await openWorkRecords(workRecordsPath(data));
+    const base = '1'.repeat(40);
+
+    for (const triggerVersion of [1, 2] as const) {
+        const work = records.create({
+            title: `Historical v${triggerVersion}`,
+            repository: 'example/repo',
+            kind: 'feature',
+        });
+        const head = String(triggerVersion + 1).repeat(40);
+
+        records.saveReviewerSelection(work.workId, {
+            workId: work.workId,
+            base,
+            head,
+            reviewers: [
+                {
+                    id: 'code',
+                    triggerVersion,
+                    outcome: 'matched',
+                    rule: 'mode.always',
+                    evidence: 'Saved mode is always.',
+                    reason: 'matched: mode.always: Saved mode is always.',
+                    run: true,
+                },
+            ],
+        });
+        expect(records.reviewerSelection(work.workId)?.reviewers[0]?.triggerVersion).toBe(triggerVersion);
+
+        const current = records.read(work.workId);
+
+        records.recordSelectedReviewRound(work.workId, current.revision, {
+            base: head,
+            reviewers: [{ axis: 'code', verdict: 'approve', findings: [] }],
+        });
+        expect(records.reviewRounds(work.workId)[0]?.reviewers[0]?.selection?.triggerVersion).toBe(triggerVersion);
+    }
+
+    const unsupported = records.create({
+        title: 'Unsupported v4',
+        repository: 'example/repo',
+        kind: 'feature',
+    });
+
+    expect(() =>
+        records.saveReviewerSelection(unsupported.workId, {
+            workId: unsupported.workId,
+            base,
+            head: '4'.repeat(40),
+            reviewers: [
+                {
+                    id: 'code',
+                    triggerVersion: 4 as never,
+                    outcome: 'matched',
+                    rule: 'mode.always',
+                    evidence: 'Saved mode is always.',
+                    reason: 'matched: mode.always: Saved mode is always.',
+                    run: true,
+                },
+            ],
+        }),
+    ).toThrow(WorkRecordError);
+    expect(records.reviewerSelection(unsupported.workId)).toBeNull();
+
+    records.close();
+});

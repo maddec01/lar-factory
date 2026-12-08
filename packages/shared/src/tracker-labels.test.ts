@@ -7,26 +7,34 @@ afterEach(() => {
     vi.unstubAllEnvs();
 });
 
-/** A gh that records each call and its JSON body, answering from `answer`. */
-function fakeGh(answer: (method: string, path: string) => unknown = () => ({ name: 'x' })) {
-    const calls: { hostname?: string; method: string; path: string; body?: unknown }[] = [];
-    const gh = async (args: string[], input?: string) => {
-        const hostnameIdx = args.indexOf('--hostname');
-        const hostname = hostnameIdx >= 0 ? args[hostnameIdx + 1] : undefined;
-        const method = args[args.indexOf('--method') + 1]!;
-        const path = args[args.indexOf('--method') + 2]!;
+/** A GitHub HTTP client stub that records each request and its JSON body, answering from `answer`. */
+function fakeGitHubHttp(answer: (method: string, path: string) => unknown = () => ({ name: 'x' })) {
+    const calls: { method: string; url: string; body?: unknown }[] = [];
+    const githubHttp = createGitHubHttpClient({
+        env: { GH_TOKEN: 'test-token' },
+        fetch: async (input, init) => {
+            const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+            const method = init?.method ?? 'GET';
+            const path = url.replace(/^https:\/\/api\.github\.com\//, '');
 
-        calls.push({ hostname, method, path, ...(input !== undefined && { body: JSON.parse(input) as unknown }) });
+            calls.push({
+                method,
+                url,
+                ...(typeof init?.body === 'string' && { body: JSON.parse(init.body) as unknown }),
+            });
 
-        const answered = answer(method, path);
+            const answered = answer(method, path);
 
-        return answered === undefined ? '' : JSON.stringify(answered);
-    };
+            if (answered === undefined) return new Response(null, { status: 204 });
+
+            return new Response(JSON.stringify(answered), { status: method === 'POST' ? 201 : 200 });
+        },
+    });
 
     return {
         calls,
         commands: {
-            gh,
+            githubHttp,
             az: async () => {
                 throw new Error('az is not for a GitHub repository');
             },
@@ -34,38 +42,53 @@ function fakeGh(answer: (method: string, path: string) => unknown = () => ({ nam
     };
 }
 
-test('GitHub adds and removes labels on a ticket one change at a time, never setting the whole list', async () => {
+test('GitHub label mutations route through GitHubHttpClient without spawning gh api', async () => {
     vi.stubEnv('GH_HOST', 'ghe.example.com');
 
-    const { calls, commands } = fakeGh(() => ({ name: 'triage' }));
+    const { calls, commands } = fakeGitHubHttp((method, path) => {
+        if (method === 'DELETE') return undefined;
+
+        if (method === 'PATCH') return { name: 'renamed', color: '123456', description: 'Updated' };
+
+        if (path.endsWith('/labels')) return { name: 'triage', color: 'ededed' };
+
+        return [];
+    });
     const labels = trackerLabels('team/app', commands);
 
-    await labels.create({ name: 'triage' });
+    expect(await labels.create({ name: 'triage' })).toEqual({ name: 'triage', color: 'ededed' });
+    expect(await labels.update('triage', { name: 'renamed', color: '123456', description: 'Updated' })).toEqual({
+        name: 'renamed',
+        color: '123456',
+        description: 'Updated',
+    });
+    await labels.delete('renamed');
     await labels.addToTicket(7, ['one', 'two']);
     await labels.removeFromTicket(7, ['three', 'four five']);
     expect(calls).toEqual([
         {
-            hostname: 'github.com',
             method: 'POST',
-            path: 'repos/team/app/labels',
+            url: 'https://api.github.com/repos/team/app/labels',
             body: { name: 'triage', color: 'ededed' },
         },
         {
-            hostname: 'github.com',
+            method: 'PATCH',
+            url: 'https://api.github.com/repos/team/app/labels/triage',
+            body: { new_name: 'renamed', color: '123456', description: 'Updated' },
+        },
+        { method: 'DELETE', url: 'https://api.github.com/repos/team/app/labels/renamed' },
+        {
             method: 'POST',
-            path: 'repos/team/app/issues/7/labels',
+            url: 'https://api.github.com/repos/team/app/issues/7/labels',
             body: { labels: ['one', 'two'] },
         },
-        { hostname: 'github.com', method: 'DELETE', path: 'repos/team/app/issues/7/labels/three' },
-        { hostname: 'github.com', method: 'DELETE', path: 'repos/team/app/issues/7/labels/four%20five' },
+        { method: 'DELETE', url: 'https://api.github.com/repos/team/app/issues/7/labels/three' },
+        { method: 'DELETE', url: 'https://api.github.com/repos/team/app/issues/7/labels/four%20five' },
     ]);
 });
 
 const azureRepo = 'contoso/Fabrikam%20Fiber/api';
 const noAz = (calls: string[][]) => ({
-    gh: async () => {
-        throw new Error('gh is not for an Azure repository');
-    },
     az: async (args: string[]) => {
         calls.push(args);
 
@@ -93,27 +116,34 @@ test('in a read-only session every Azure label write is refused with the existin
 test("neither tracker addresses a label named .., which encoding can't keep inside its route", async () => {
     const name = '..';
     const calls: string[][] = [];
-    const { calls: ghCalls, commands } = fakeGh();
+    const { calls: httpCalls, commands } = fakeGitHubHttp();
 
     await expect(trackerLabels(azureRepo, noAz(calls)).update(name, { name: 'new' })).rejects.toThrow("can't address");
     await expect(trackerLabels(azureRepo, noAz(calls)).delete(name)).rejects.toThrow("can't address");
     await expect(trackerLabels('team/app', commands).delete(name)).rejects.toThrow("can't address");
     await expect(trackerLabels('team/app', commands).update(name, { name: 'new' })).rejects.toThrow("can't address");
     await expect(trackerLabels('team/app', commands).removeFromTicket(7, [name])).rejects.toThrow("can't address");
-    expect([calls, ghCalls]).toEqual([[], []]);
+    expect([calls, httpCalls]).toEqual([[], []]);
 });
 
-test("GitHub reads a ticket's labels and type through GitHubHttpClient, and changes its type by name via gh", async () => {
+test("GitHub reads and sets a ticket's type through GitHubHttpClient without spawning gh api", async () => {
     vi.stubEnv('GH_HOST', 'ghe.example.com');
 
-    const { calls, commands } = fakeGh(() => ({}));
-    const readPaths: string[] = [];
+    const requests: { method: string; url: string; body?: unknown }[] = [];
     const githubHttp = createGitHubHttpClient({
         env: { GH_TOKEN: 'test-token' },
-        fetch: async (input) => {
+        fetch: async (input, init) => {
             const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+            const method = init?.method ?? 'GET';
 
-            readPaths.push(url);
+            requests.push({
+                method,
+                url,
+                ...(typeof init?.body === 'string' && { body: JSON.parse(init.body) as unknown }),
+            });
+
+            if (method === 'PATCH' && url === 'https://api.github.com/repos/team/app/issues/12')
+                return new Response(JSON.stringify({ number: 12, type: { name: 'Feature' } }), { status: 200 });
 
             if (url === 'https://api.github.com/repos/team/app/issues/12')
                 return new Response(
@@ -128,23 +158,20 @@ test("GitHub reads a ticket's labels and type through GitHubHttpClient, and chan
             return new Response(JSON.stringify({ message: 'Forbidden' }), { status: 403 });
         },
     });
-    const kinds = ticketKinds('team/app', { ...commands, githubHttp });
+    const kinds = ticketKinds('team/app', { githubHttp });
 
     expect(await kinds.read(12)).toEqual({ labels: ['bug', 'docs'], type: 'Bug' });
     await expect(kinds.read(99)).rejects.toThrow('HTTP 403: Forbidden');
     await kinds.setType(12, 'Feature');
-    expect(readPaths).toEqual([
-        'https://api.github.com/repos/team/app/issues/12',
-        'https://api.github.com/repos/team/app/issues/99',
-    ]);
-    expect(calls).toEqual([
-        { hostname: 'github.com', method: 'PATCH', path: 'repos/team/app/issues/12', body: { type: 'Feature' } },
+    expect(requests).toEqual([
+        { method: 'GET', url: 'https://api.github.com/repos/team/app/issues/12' },
+        { method: 'GET', url: 'https://api.github.com/repos/team/app/issues/99' },
+        { method: 'PATCH', url: 'https://api.github.com/repos/team/app/issues/12', body: { type: 'Feature' } },
     ]);
     expect(await kinds.boardTypes()).toBeNull();
 });
 
-test('GitHub lists repository labels across pages through GitHubHttpClient and propagates HTTP errors without calling gh', async () => {
-    const { calls, commands } = fakeGh();
+test('GitHub lists repository labels across pages through GitHubHttpClient and propagates HTTP errors', async () => {
     const githubHttp = createGitHubHttpClient({
         env: { GH_TOKEN: 'test-token' },
         fetch: async (input) => {
@@ -165,12 +192,9 @@ test('GitHub lists repository labels across pages through GitHubHttpClient and p
         },
     });
 
-    expect(await trackerLabels('team/app', { ...commands, githubHttp }).list()).toEqual([
+    expect(await trackerLabels('team/app', { githubHttp }).list()).toEqual([
         { name: 'bug', color: 'd73a4a', description: 'Broken' },
         { name: 'docs', color: '0075ca' },
     ]);
-    await expect(trackerLabels('team/broken', { ...commands, githubHttp }).list()).rejects.toThrow(
-        'HTTP 502: Bad Gateway',
-    );
-    expect(calls).toEqual([]);
+    await expect(trackerLabels('team/broken', { githubHttp }).list()).rejects.toThrow('HTTP 502: Bad Gateway');
 });

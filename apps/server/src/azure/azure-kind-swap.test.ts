@@ -36,8 +36,8 @@ const on = (
     return {
         workItem,
         az,
-        kinds: ticketKinds(REPO, { gh: async () => '', az: az.run }),
-        labels: trackerLabels(REPO, { gh: async () => '', az: az.run }),
+        kinds: ticketKinds(REPO, { az: az.run }),
+        labels: trackerLabels(REPO, { az: az.run }),
     };
 };
 
@@ -86,7 +86,6 @@ test('someone changing the work item since the read fails the type change whole'
     const { workItem, az } = on({ type: 'User Story', description: 'Text' });
     const stale = fakeAz({ items: [workItem] });
     const racing = ticketKinds(REPO, {
-        gh: async () => '',
         az: async (args) => {
             const answer = await az.run(args);
 

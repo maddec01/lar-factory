@@ -448,6 +448,12 @@ function withCooldown(client: DefaultGitHubHttpClient, cooldown: Cooldown = ghCo
             runWithCooldown(cooldown, () => client.getPages<T>(path, options)),
         ...withGetIfChangedCooldown(client, cooldown),
         ...withGraphqlCooldown(client, cooldown),
+        post: <T = unknown>(path: string, body?: unknown) =>
+            runWithCooldown(cooldown, () => client.post<T>(path, body)),
+        patch: <T = unknown>(path: string, body?: unknown) =>
+            runWithCooldown(cooldown, () => client.patch<T>(path, body)),
+        delete: <T = void>(path: string, body?: unknown) =>
+            runWithCooldown(cooldown, () => client.delete<T>(path, body)),
     };
 }
 
@@ -975,10 +981,19 @@ export async function readPrBody(
 export async function editPrBody(
     url: string,
     body: string,
-    run: (args: string[]) => Promise<string> = gh,
+    run?: (args: string[]) => Promise<string>,
+    client?: Pick<GitHubHttpClient, 'patch'>,
 ): Promise<void> {
-    // -f sends the body as a string as is; -F would read a body starting with @ as a file.
-    await run(['api', '--hostname', 'github.com', '--method', 'PATCH', pullPath(url), '-f', `body=${body}`]);
+    const path = pullPath(url);
+
+    if (run && !client) {
+        // -f sends the body as a string as is; -F would read a body starting with @ as a file.
+        await run(['api', '--hostname', 'github.com', '--method', 'PATCH', path, '-f', `body=${body}`]);
+
+        return;
+    }
+
+    await (client ?? boardGitHubHttpClient).patch(path, { body });
 }
 
 /** The repository's default branch and the commit at its head. */
@@ -1259,23 +1274,27 @@ export async function deleteRemoteBranch(
     branch: string,
     expectedHead?: string,
     run?: (args: string[]) => Promise<string>,
-    client?: Pick<GitHubHttpClient, 'get'>,
+    client?: Pick<GitHubHttpClient, 'get' | 'delete'>,
 ): Promise<void> {
     const ref = `repos/${repo}/git/refs/heads/${encodeURIComponent(branch)}`;
+    const http = client ?? boardGitHubHttpClient;
 
     if (expectedHead !== undefined) {
         const current =
-            client || !run
-                ? (
-                      (await (client ?? boardGitHubHttpClient).get<{ object?: { sha?: string } }>(ref)).object?.sha ??
-                      ''
-                  ).trim()
-                : (await run(['api', '--hostname', 'github.com', ref, '--jq', '.object.sha'])).trim();
+            run && !client
+                ? (await run(['api', '--hostname', 'github.com', ref, '--jq', '.object.sha'])).trim()
+                : ((await http.get<{ object?: { sha?: string } }>(ref)).object?.sha ?? '').trim();
 
         if (current !== expectedHead) throw new Error('GitHub branch changed. Inspect and confirm again.');
     }
 
     // GitHub's delete-ref API has no expected-object-ID precondition. Recheck through
     // the same authenticated provider immediately before deletion; Azure uses a CAS.
-    await (run ?? gh)(['api', '--hostname', 'github.com', '--method', 'DELETE', ref]);
+    if (run && !client) {
+        await run(['api', '--hostname', 'github.com', '--method', 'DELETE', ref]);
+
+        return;
+    }
+
+    await http.delete(ref);
 }

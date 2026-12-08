@@ -72,13 +72,10 @@ test("saving a GitHub issue's description edits its body with gh, and its detail
 });
 
 const labelWrite = (board: Board, body: object) => board.post(body, board.url, '/api/item-labels');
-const methodIndex = (args: string[]) => args.indexOf('--method');
 const labelCalls = async (board: Board) =>
-    (await board.calls()).filter((args) => {
-        const idx = methodIndex(args);
-
-        return args[0] === 'api' && idx > 0 && /\/issues\/12\/labels/.test(String(args[idx + 2]));
-    });
+    (await board.httpCalls()).filter(
+        ([kind, url]) => (kind === 'http-post' || kind === 'http-delete') && /\/issues\/12\/labels/.test(String(url)),
+    );
 
 /** A home with `tag-ticket` access `allowed` or refused on this repository. */
 function taggingHome(t: TestContext, allowed = true): Record<string, string> {
@@ -129,14 +126,10 @@ test("adding and removing a GitHub label each make one call, and the reply's row
 
     assert.deepEqual([removed.status, afterRemove.board.items[0]!.labels], [200, ['status-list', 'area-ui']]);
     assert.deepEqual(
-        (await labelCalls(board)).map((args) => {
-            const idx = methodIndex(args);
-
-            return [args[idx + 1], args[idx + 2]];
-        }),
+        (await labelCalls(board)).map(([kind, url]) => [kind, url]),
         [
-            ['POST', 'repos/maddec01/lar-factory/issues/12/labels'],
-            ['DELETE', 'repos/maddec01/lar-factory/issues/12/labels/docs'],
+            ['http-post', 'https://api.github.com/repos/maddec01/lar-factory/issues/12/labels'],
+            ['http-delete', 'https://api.github.com/repos/maddec01/lar-factory/issues/12/labels/docs'],
         ],
     );
     // Records refresh from the tickets the board last read, so the change holds through them and the read after it.
@@ -201,10 +194,9 @@ test('changing a kind swaps the ticket through the tracker, and the reply and la
     assert.deepEqual(shown.labels.filter((l) => l !== 'status-list').sort(), ['docs', 'type: feature']);
     await until(board, (d) => d.items[0]!.labels.includes('type: feature') && d.items[0]!.kind === 'feature');
     assert.ok(
-        (await board.calls()).some((args) => {
-            const idx = methodIndex(args);
-
-            return idx > 0 && args[idx + 1] === 'PATCH' && args[idx + 2] === 'repos/maddec01/lar-factory/issues/12';
-        }),
+        (await board.httpCalls()).some(
+            ([kind, url]) =>
+                kind === 'http-patch' && url === 'https://api.github.com/repos/maddec01/lar-factory/issues/12',
+        ),
     );
 });

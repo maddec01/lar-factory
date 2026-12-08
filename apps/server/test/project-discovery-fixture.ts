@@ -1,7 +1,8 @@
 // Spawned board fixtures supply project observations at the discovery seam, record launches at the launch seam,
 // and answer conditional GitHub REST and GraphQL reads offline from FAKE_GH_STATE.
-import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, watch, writeFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
+import { dirname } from 'node:path';
 
 interface FakeIssue {
     __typename?: string;
@@ -34,6 +35,7 @@ interface FakeGhState {
         types?: string[];
         ownerType?: string;
         readFails?: boolean;
+        failCreate?: boolean;
     };
     unindexed?: string[];
     builds?: unknown[];
@@ -51,6 +53,7 @@ interface FakeGhState {
     branchRules?: Record<string, unknown[]>;
     liveBodies?: Record<string, string>;
     prReadDelay?: number;
+    prEditHold?: string;
 }
 
 function loadRepoIssues(options: FakeGhState): Record<string, FakeIssue[]> {
@@ -238,15 +241,176 @@ globalThis.fetch = async (input, init) => {
 
     if (!stateFile) throw new Error(`Offline test blocked GitHub API request to ${url}`);
 
-    if (url === 'https://api.github.com/graphql' && (init?.method ?? 'GET').toUpperCase() === 'POST') {
+    const method = (init?.method ?? 'GET').toUpperCase();
+
+    if (url === 'https://api.github.com/graphql' && method === 'POST') {
         return handleGraphql(stateFile, init);
     }
 
-    appendFileSync(stateFile + '.http', JSON.stringify(['http-get', url]) + '\n');
+    const rawBody = typeof init?.body === 'string' ? init.body : undefined;
+
+    appendFileSync(
+        stateFile + '.http',
+        JSON.stringify([`http-${method.toLowerCase()}`, url, ...(rawBody !== undefined ? [rawBody] : [])]) + '\n',
+    );
 
     const options = JSON.parse(readFileSync(stateFile, 'utf8')) as FakeGhState;
     const parsedUrl = new URL(url);
     const pathname = parsedUrl.pathname;
+
+    if (method !== 'GET') {
+        const persist = (repoIssues?: Record<string, FakeIssue[]>) => {
+            if (repoIssues) {
+                options.repoIssues = repoIssues;
+                delete options.items;
+            }
+
+            writeFileSync(stateFile, JSON.stringify(options));
+        };
+        const payload = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
+
+        const ticketLabelsMatch = /^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)\/labels(?:\/([^/]+))?$/.exec(pathname);
+
+        if (ticketLabelsMatch && (method === 'POST' || method === 'DELETE')) {
+            if (options.fail === 'ticket-labels')
+                return jsonResponse({ message: 'Resource not accessible by integration' }, 403);
+
+            const repoIssues = loadRepoIssues(options);
+            const content = (repoIssues[ticketLabelsMatch[1]!] ?? []).find(
+                (c) => c.number === Number(ticketLabelsMatch[2]),
+            );
+
+            if (content) {
+                const added = method === 'POST' && Array.isArray(payload.labels) ? (payload.labels as string[]) : [];
+                const removed = ticketLabelsMatch[3] ? decodeURIComponent(ticketLabelsMatch[3]) : null;
+                const existing = content.labels?.nodes ?? [];
+
+                content.labels = {
+                    nodes: [...existing.filter((l) => l.name !== removed), ...added.map((name) => ({ name }))],
+                };
+                persist(repoIssues);
+            }
+
+            return method === 'DELETE' ? new Response(null, { status: 204 }) : jsonResponse([]);
+        }
+
+        const issuePatchMatch = /^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)$/.exec(pathname);
+
+        if (issuePatchMatch && method === 'PATCH') {
+            if (options.fail === 'ticket-type')
+                return jsonResponse({ message: 'Resource not accessible by integration' }, 403);
+
+            const repoIssues = loadRepoIssues(options);
+            const content = (repoIssues[issuePatchMatch[1]!] ?? []).find(
+                (c) => c.number === Number(issuePatchMatch[2]),
+            );
+
+            if (content) {
+                if (typeof payload.type === 'string') content.issueType = { name: payload.type };
+
+                if (typeof payload.body === 'string') content.body = payload.body;
+
+                if (typeof payload.title === 'string') content.title = payload.title;
+
+                persist(repoIssues);
+            }
+
+            return jsonResponse({
+                number: Number(issuePatchMatch[2]),
+                labels: content?.labels?.nodes ?? [],
+                type: content?.issueType ?? null,
+            });
+        }
+
+        const pullPatchMatch = /^\/repos\/([^/]+\/[^/]+)\/pulls\/(\d+)$/.exec(pathname);
+
+        if (pullPatchMatch && method === 'PATCH') {
+            if (options.prEditHold) {
+                await new Promise<void>((resolve) => {
+                    const ready = () => {
+                        if (existsSync(options.prEditHold!)) {
+                            watcher.close();
+                            resolve();
+                        }
+                    };
+                    const watcher = watch(dirname(options.prEditHold!), ready);
+
+                    ready();
+                });
+            }
+
+            if (options.fail === 'pr-edit') return jsonResponse({ message: 'Bad Gateway' }, 502);
+
+            const prUrl = `https://github.com/${pullPatchMatch[1]!}/pull/${pullPatchMatch[2]!}`;
+            const body = typeof payload.body === 'string' ? payload.body : '';
+            const repoIssues = loadRepoIssues(options);
+
+            for (const item of Object.values(repoIssues).flat()) {
+                for (const pr of item.closedByPullRequestsReferences?.nodes ?? []) {
+                    if (pr.url === prUrl) pr.body = body;
+                }
+            }
+
+            if (options.liveBodies?.[prUrl] !== undefined) options.liveBodies[prUrl] = body;
+
+            persist(repoIssues);
+
+            return jsonResponse({ url: prUrl, body });
+        }
+
+        const repoLabelsPostMatch = /^\/repos\/([^/]+\/[^/]+)\/labels$/.exec(pathname);
+
+        if (repoLabelsPostMatch && method === 'POST') {
+            if (options.vocabulary?.failCreate) return jsonResponse({ message: 'Label creation refused' }, 403);
+
+            const name = typeof payload.name === 'string' ? payload.name : '';
+
+            if (options.vocabulary) {
+                options.vocabulary.labels ??= [];
+                options.vocabulary.labels.push(name);
+            } else {
+                options.repoLabels ??= {};
+                options.repoLabels[repoLabelsPostMatch[1]!] ??= [];
+                options.repoLabels[repoLabelsPostMatch[1]!]!.push(name);
+            }
+
+            persist();
+
+            return jsonResponse({ name }, 201);
+        }
+
+        const repoLabelWriteMatch = /^\/repos\/([^/]+\/[^/]+)\/labels\/([^/]+)$/.exec(pathname);
+
+        if (repoLabelWriteMatch && (method === 'PATCH' || method === 'DELETE')) {
+            const labels = options.vocabulary
+                ? (options.vocabulary.labels ??= [])
+                : (options.repoLabels?.[repoLabelWriteMatch[1]!] ?? []);
+            const target = decodeURIComponent(repoLabelWriteMatch[2]!);
+            const at = labels.indexOf(target);
+            const nextName = method === 'PATCH' && typeof payload.new_name === 'string' ? payload.new_name : null;
+
+            if (at >= 0) labels.splice(at, 1, ...(nextName ? [nextName] : []));
+
+            persist();
+
+            return nextName ? jsonResponse({ name: nextName }) : new Response(null, { status: 204 });
+        }
+
+        const refDeleteMatch = /^\/repos\/([^/]+\/[^/]+)\/git\/refs\/heads\/(.+)$/.exec(pathname);
+
+        if (refDeleteMatch && method === 'DELETE') {
+            const branch = decodeURIComponent(refDeleteMatch[2]!);
+
+            if (options.branches && branch in options.branches) {
+                delete options.branches[branch];
+                persist();
+            }
+
+            return new Response(null, { status: 204 });
+        }
+
+        return jsonResponse({ message: `Unexpected ${method} ${pathname}` }, 404);
+    }
 
     if (pathname === '/rate_limit') {
         const remaining = options.remaining ?? 5000;

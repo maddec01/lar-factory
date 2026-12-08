@@ -18,6 +18,7 @@ import type { T3Settings, TranscriptDriver } from '../t3/t3-settings.ts';
 import { agentTime } from './agent-time.ts';
 import { antigravityRateModel, antigravitySessions } from './antigravity-usage.ts';
 import { codexServiceTier } from './codex-usage.ts';
+import { REFETCH_OVERLAP_MS } from './cursor-cache.ts';
 import { cursorAccountSessions, cursorRateModel } from './cursor-usage.ts';
 import { openCodeSessions } from './opencode-usage.ts';
 import { grokSessions, museSessions, piRateModel, piSessions } from './provider-usage.ts';
@@ -53,6 +54,7 @@ export const AGGREGATION_WORK_PER_CHUNK = 2_000;
 export const ITEM_WORK = 50;
 
 const TURNS_PER_QUERY = 200;
+const DEFAULT_CURSOR_RETENTION_MS = 92 * 24 * 60 * 60 * 1000;
 
 /** Where item stats read from: T3's database, settings and price table, and the home folder `~` stands for. */
 export interface StatsSources {
@@ -64,6 +66,8 @@ export interface StatsSources {
     cursorCacheDir?: string;
     /** Optional fetch override for Cursor remote usage requests (used in tests). */
     cursorFetch?: typeof fetch;
+    /** Called when a background Cursor remote usage refresh updates cached records. */
+    onCursorRefresh?: () => void;
 }
 
 // How each provider driver whose sessions count lists its local usage records.
@@ -233,21 +237,64 @@ async function withCodexServiceTiers(
     return resolved;
 }
 
+function cursorRetentionStartMs(rows: ThreadRows, cursorThreads: ReadonlySet<string>, now: number): number {
+    let earliest = Number.POSITIVE_INFINITY;
+    const consider = (value: string | null) => {
+        if (typeof value !== 'string') return;
+
+        const parsed = Date.parse(value);
+
+        if (Number.isFinite(parsed) && parsed < earliest) earliest = parsed;
+    };
+
+    for (const turn of rows.turns) {
+        if (!cursorThreads.has(turn.thread)) continue;
+
+        consider(turn.startedAt);
+        consider(turn.completedAt);
+    }
+
+    for (const run of rows.runs) {
+        if (!cursorThreads.has(run.thread)) continue;
+
+        consider(run.startedAt);
+        consider(run.completedAt);
+    }
+
+    for (const msg of rows.lastMessages) {
+        if (!cursorThreads.has(msg.thread)) continue;
+
+        consider(msg.at);
+    }
+
+    if (!Number.isFinite(earliest)) return Math.max(0, now - DEFAULT_CURSOR_RETENTION_MS);
+
+    return Math.max(0, Math.min(now, earliest) - REFETCH_OVERLAP_MS);
+}
+
 /** Each session a read counts, once per root or remote account, in T3's order, under its own provider instance. */
 async function sessionsToRead(
     settings: T3Settings,
+    rows: ThreadRows,
     sessions: readonly ThreadSession[],
     now: number,
     trace: ReadTrace,
-    cursorCacheDir?: string,
-    cursorFetch?: typeof fetch,
+    sources: Pick<StatsSources, 'cursorCacheDir' | 'cursorFetch' | 'onCursorRefresh'>,
 ): Promise<{ thread: string; session: string; transcripts: SessionTranscripts }[]> {
     const discovered = new Map<string, SessionTranscripts>();
     const cursorKeys = new Map<string, string | undefined>();
     const cursorApiKeys: string[] = [];
+    const cursorThreads = new Set<string>();
+    const cursorSessionIds = new Set<string>();
 
-    for (const { driver, instance } of sessions) {
-        if (driver !== 'cursor' || cursorKeys.has(instance)) continue;
+    for (const { thread, driver, instance, session } of sessions) {
+        if (driver !== 'cursor') continue;
+
+        cursorThreads.add(thread);
+
+        if (session.length > 0) cursorSessionIds.add(session);
+
+        if (cursorKeys.has(instance)) continue;
 
         const apiKey =
             settings.cursorInstances.get(instance)?.apiKey ?? readStoredCursorApiKey(settings.stateDir, instance, now);
@@ -261,10 +308,14 @@ async function sessionsToRead(
         cursorApiKeys.length > 0
             ? await cursorAccountSessions(cursorApiKeys, {
                   nowMs: now,
+                  retentionStartMs: cursorRetentionStartMs(rows, cursorThreads, now),
                   stateDir: settings.stateDir,
-                  cacheDir: cursorCacheDir,
+                  cacheDir: sources.cursorCacheDir,
+                  sessionIds: cursorSessionIds,
                   trace,
-                  customFetch: cursorFetch,
+                  customFetch: sources.cursorFetch,
+                  background: true,
+                  onRefresh: sources.onCursorRefresh,
               })
             : new Map();
     const read = new Set<string>();
@@ -400,7 +451,7 @@ export async function itemStats(
 
     const settings = readT3Settings(sources.settings, sources.home);
     const pricing = await loadPricing(sources.rates, settings, trace);
-    const found = await sessionsToRead(settings, sessions, now, trace, sources.cursorCacheDir, sources.cursorFetch);
+    const found = await sessionsToRead(settings, rows, sessions, now, trace, sources);
 
     trace.step('warm');
 

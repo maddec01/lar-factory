@@ -5,7 +5,7 @@ import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { test } from 'vite-plus/test';
+import { test, vi } from 'vite-plus/test';
 
 import { protocolStatsInputs } from '../../test/execution-observations.ts';
 import {
@@ -22,12 +22,7 @@ import {
 import type { FixtureThread } from '../../test/stats-db.ts';
 import { readT3Db, threadRows, threadSessions } from '../t3/t3-db.ts';
 import { issueKey, namedIssue } from '../threads/item-threads.ts';
-import {
-    CURSOR_ACCOUNT_CACHE_FILE_NAME,
-    CURSOR_ACCOUNT_TTL_MS,
-    cursorCredentialKey,
-    encodeCursorAccountCaches,
-} from './cursor-cache.ts';
+import { CURSOR_ACCOUNT_CACHE_FILE_NAME, CURSOR_ACCOUNT_TTL_MS, cursorCredentialKey } from './cursor-cache.ts';
 import { DEDUP_RECORDS_PER_CHUNK, itemStats } from './item-stats.ts';
 import type { StatsSources } from './item-stats.ts';
 import { createReadTrace } from './read-trace.ts';
@@ -684,9 +679,23 @@ test('itemStats populates Antigravity tokens and API cost with model alias and r
     assert.ok(Math.abs((actual?.costUsd ?? NaN) - expectedCost) < 1e-9, `${actual?.costUsd} is not ${expectedCost}`);
 });
 
-test('itemStats makes no Cursor HTTP requests when no session has driver cursor', async (t) => {
+test('itemStats makes no Cursor HTTP requests when no session has driver cursor even with a valid Cursor API key', async (t) => {
     const home = tempDir(t, 'lar-no-cursor-home-');
+    const stateDir = tempDir(t, 'lar-no-cursor-state-');
+    const settingsPath = join(stateDir, 'settings.json');
     let fetchCalls = 0;
+
+    writeFileSync(
+        settingsPath,
+        JSON.stringify({
+            providerInstances: {
+                cursor: {
+                    driver: 'cursor',
+                    environment: [{ name: 'CURSOR_API_KEY', value: 'valid-unused-cursor-key' }],
+                },
+            },
+        }),
+    );
 
     claudeHome(
         t,
@@ -704,6 +713,7 @@ test('itemStats makes no Cursor HTTP requests when no session has driver cursor'
     ]);
     const stats = await reader(db, {
         home,
+        settings: settingsPath,
         cursorFetch: async () => {
             fetchCalls++;
 
@@ -825,6 +835,14 @@ test('itemStats attributes Cursor remote usage by conversationId with rateModel,
     const rates = usageRates(t, {
         'xai/grok-3': { input_cost_per_token: 2e-6, output_cost_per_token: 8e-6 },
     });
+    let resolveRefresh!: () => void;
+    const refreshed = new Promise<void>((resolve) => {
+        resolveRefresh = resolve;
+    });
+
+    await reader(db, { settings: settingsPath, rates, cursorFetch, onCursorRefresh: resolveRefresh });
+    await refreshed;
+
     const stats = await reader(db, { settings: settingsPath, rates, cursorFetch });
 
     const item107 = stats(REPO, 107);
@@ -926,38 +944,21 @@ test('itemStats reuses fresh T3 Cursor cache read-only without HTTP calls or mod
     );
 
     const t3CachePath = join(stateDir, CURSOR_ACCOUNT_CACHE_FILE_NAME);
-    const t3CacheContent = encodeCursorAccountCaches(
-        new Map([
-            [
-                cursorCredentialKey(apiKey),
-                {
-                    accountKey: 'acct-t3-fresh',
-                    sinceMs: 0,
-                    untilMs: NOW - 10_000,
-                    fetchedAtMs: NOW - 10_000,
-                    records: [
-                        {
-                            provider: 'cursor',
-                            timestampMs: NOW - 15_000,
-                            model: 'cursor-claude-sonnet-4-5-high',
-                            rateModel: 'claude-sonnet-4-5',
-                            sessionId: 'conv-t3-cached',
-                            totals: {
-                                uncachedInputTokens: 800,
-                                cachedInputTokens: 100,
-                                cacheCreationTokens: 0,
-                                outputTokens: 200,
-                                reasoningTokens: 0,
-                            },
-                            reportedCostUsd: 0.15,
-                            speed: 'standard',
-                            dedupeKey: 'cursor-account:acct-t3-fresh:k1:0',
-                        },
-                    ],
-                },
-            ],
-        ]),
-    );
+    const t3CacheSinceMs = NOW - 7 * 24 * 60 * 60 * 1000;
+    // Hand-written literal T3 usage-cursor-account-cache-v2.json fixture with sinceMs > 0.
+    const t3CacheContent = JSON.stringify({
+        version: 2,
+        strings: ['cursor-claude-sonnet-4-5-high', 'conv-t3-cached'],
+        accounts: {
+            [cursorCredentialKey(apiKey)]: {
+                accountKey: 'acct-t3-fresh',
+                sinceMs: t3CacheSinceMs,
+                untilMs: NOW - 10_000,
+                fetchedAtMs: NOW - 10_000,
+                records: [[NOW - 15_000, 0, 1, 800, 100, 0, 200, 0.15, 'cursor-account:acct-t3-fresh:k1:0']],
+            },
+        },
+    });
 
     writeFileSync(t3CachePath, t3CacheContent);
 
@@ -1066,13 +1067,19 @@ test('itemStats persists Lar Factory Cursor cache, applies failure cooldown whil
         if (url.endsWith('/GetFilteredUsageEvents')) {
             return new Response(
                 JSON.stringify({
-                    totalUsageEventsCount: 1,
+                    totalUsageEventsCount: 2,
                     usageEventsDisplay: [
                         {
                             timestamp: String(NOW - 5_000),
                             model: 'cursor-claude-sonnet-4-5',
                             conversationId: 'conv-shared',
                             tokenUsage: { inputTokens: 400, outputTokens: 100, totalCents: 20 },
+                        },
+                        {
+                            timestamp: String(NOW - 4_000),
+                            model: 'cursor-claude-sonnet-4-5',
+                            conversationId: 'conv-unrelated-other-project',
+                            tokenUsage: { inputTokens: 900, outputTokens: 100, totalCents: 50 },
                         },
                     ],
                 }),
@@ -1087,6 +1094,10 @@ test('itemStats persists Lar Factory Cursor cache, applies failure cooldown whil
         sqlRows: threadRows(open),
         sqlSessions: threadSessions(open),
     }));
+    let resolveInitialRefresh!: () => void;
+    const initialRefreshed = new Promise<void>((resolve) => {
+        resolveInitialRefresh = resolve;
+    });
     const sources: StatsSources = {
         db,
         home,
@@ -1094,9 +1105,19 @@ test('itemStats persists Lar Factory Cursor cache, applies failure cooldown whil
         rates,
         cursorCacheDir: cacheDir,
         cursorFetch,
+        onCursorRefresh: resolveInitialRefresh,
     };
 
-    // Initial read: both keys resolve to the same account, deduplicated without double-counting.
+    // Initial read returns immediately with local Claude stats + timing while Cursor refreshes in the background.
+    const initial = await itemStats(sources, sqlRows, NOW, { sessions: sqlSessions });
+
+    assert.equal(initial(['t-e2e'])?.tokens, 150);
+    assert.equal(initial(['t-e2e'])?.agentMs, 10 * MIN);
+    assert.equal(initial(['t-e2e'])?.wallMs, 10 * MIN);
+
+    await initialRefreshed;
+
+    // Next read serves both keys deduplicated to the same account without double-counting.
     const first = await itemStats(sources, sqlRows, NOW, { sessions: sqlSessions });
     const firstStats = first(['t-e2e']);
 
@@ -1107,11 +1128,12 @@ test('itemStats persists Lar Factory Cursor cache, applies failure cooldown whil
     const persisted = readFileSync(join(cacheDir, CURSOR_ACCOUNT_CACHE_FILE_NAME), 'utf8');
 
     assert.ok(!persisted.includes('key-alpha') && !persisted.includes('key-beta'));
+    assert.ok(!persisted.includes('conv-unrelated-other-project'), 'unrelated conversations are not persisted');
     assert.ok(persisted.includes(cursorCredentialKey('key-alpha')));
     assert.ok(persisted.includes(cursorCredentialKey('key-beta')));
     assert.deepEqual(readdirSync(stateDir), ['settings.json'], 'never writes to T3 stateDir');
 
-    // After TTL expires, remote fails -> triggers cooldown, returns cached Cursor + Claude stats.
+    // After TTL expires, remote fails -> triggers cooldown, returns cached Cursor + Claude stats immediately.
     failRemote = true;
 
     const callsBeforeFailure = totalHttpCalls;
@@ -1121,9 +1143,11 @@ test('itemStats persists Lar Factory Cursor cache, applies failure cooldown whil
 
     assert.equal(failedStats?.tokens, 500 + 150);
     assert.equal(failedStats?.agentMs, 10 * MIN);
-    assert.ok(totalHttpCalls > callsBeforeFailure, 'attempted remote refresh after TTL expired');
+    await vi.waitFor(() => {
+        assert.ok(totalHttpCalls > callsBeforeFailure, 'attempted background remote refresh after TTL expired');
+    });
 
-    // Immediate retry during 60s cooldown must not hit remote again and keeps cached stats.
+    // Wait briefly for the failing background refresh to record cooldown, then verify immediate retry skips remote.
     const callsAfterFailure = totalHttpCalls;
     const duringCooldown = await itemStats(sources, sqlRows, failedTime + 10_000, { sessions: sqlSessions });
 

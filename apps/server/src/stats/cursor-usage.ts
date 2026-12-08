@@ -10,6 +10,7 @@
 // without throwing or logging credentials.
 
 import { createHash, randomUUID } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 
@@ -39,6 +40,7 @@ const DEFAULT_CURSOR_API_ENDPOINT = 'https://api2.cursor.sh';
 const DEFAULT_PAGE_SIZE = 1000;
 const DEFAULT_PAGE_TIMEOUT_MS = 10_000;
 const DEFAULT_OVERALL_TIMEOUT_MS = 60_000;
+const DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 const MAX_SESSION_TTL_MS = 5 * 60_000;
 const SESSION_EXPIRY_BUFFER_MS = 30_000;
 const MAX_CACHED_SESSIONS = 16;
@@ -60,6 +62,7 @@ export interface CursorUsageReaderOptions {
     pageSize?: number;
     pageTimeoutMs?: number;
     overallTimeoutMs?: number;
+    maxResponseBytes?: number;
 }
 
 export interface CursorUsageReader {
@@ -168,6 +171,73 @@ function requestSignal(overall: AbortSignal, timeoutMs: number): AbortSignal {
     return AbortSignal.any([overall, AbortSignal.timeout(timeoutMs)]);
 }
 
+async function readJsonResponse(
+    response: Response,
+    maxBytes: number,
+    trace: ReadTrace,
+    errorMessage: string,
+): Promise<unknown> {
+    const contentLengthHeader = response.headers.get('content-length');
+
+    if (contentLengthHeader !== null) {
+        const declared = Number(contentLengthHeader);
+
+        if (Number.isFinite(declared) && declared > maxBytes) {
+            await response.body?.cancel().catch(() => {});
+            throw new CursorUsageError('Account usage response too large');
+        }
+    }
+
+    const body = response.body;
+
+    if (!body) {
+        try {
+            const text = await trace.wait(response.text());
+
+            if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+                throw new CursorUsageError('Account usage response too large');
+            }
+
+            return JSON.parse(text);
+        } catch (err) {
+            if (err instanceof CursorUsageError) throw err;
+
+            throw new CursorUsageError(errorMessage);
+        }
+    }
+
+    const reader = body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+
+    try {
+        for (;;) {
+            const { done, value } = await trace.wait(reader.read());
+
+            if (done) break;
+
+            if (!value) continue;
+
+            totalBytes += value.byteLength;
+
+            if (totalBytes > maxBytes) {
+                await reader.cancel().catch(() => {});
+                throw new CursorUsageError('Account usage response too large');
+            }
+
+            chunks.push(value);
+        }
+    } finally {
+        reader.releaseLock();
+    }
+
+    try {
+        return JSON.parse(Buffer.concat(chunks, totalBytes).toString('utf8'));
+    } catch {
+        throw new CursorUsageError(errorMessage);
+    }
+}
+
 /** Creates a Cursor dashboard usage reader with its own 5-minute JWT session cache. */
 export function createCursorUsageReader(options: CursorUsageReaderOptions = {}): CursorUsageReader {
     const fetchFn = options.fetch ?? globalThis.fetch;
@@ -175,6 +245,7 @@ export function createCursorUsageReader(options: CursorUsageReaderOptions = {}):
     const pageSize = options.pageSize ?? DEFAULT_PAGE_SIZE;
     const pageTimeoutMs = options.pageTimeoutMs ?? DEFAULT_PAGE_TIMEOUT_MS;
     const overallTimeoutMs = options.overallTimeoutMs ?? DEFAULT_OVERALL_TIMEOUT_MS;
+    const maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
     const sessions = new Map<string, CachedSession>();
 
     async function exchangeApiKey(apiKey: string, overall: AbortSignal, trace: ReadTrace): Promise<string> {
@@ -193,13 +264,7 @@ export function createCursorUsageReader(options: CursorUsageReaderOptions = {}):
 
         if (response.status < 200 || response.status >= 300) throw new CursorUsageError('API key exchange failed');
 
-        let parsed: unknown;
-
-        try {
-            parsed = await trace.wait(response.json());
-        } catch {
-            throw new CursorUsageError('Invalid API key exchange response');
-        }
+        const parsed = await readJsonResponse(response, maxResponseBytes, trace, 'Invalid API key exchange response');
 
         if (!isPlainObject(parsed) || typeof parsed.accessToken !== 'string' || !parsed.accessToken) {
             throw new CursorUsageError('Invalid API key exchange response');
@@ -232,13 +297,7 @@ export function createCursorUsageReader(options: CursorUsageReaderOptions = {}):
             throw new CursorUsageError('Account membership request failed');
         }
 
-        let parsed: unknown;
-
-        try {
-            parsed = await trace.wait(response.json());
-        } catch {
-            throw new CursorUsageError('Invalid account membership response');
-        }
+        const parsed = await readJsonResponse(response, maxResponseBytes, trace, 'Invalid account membership response');
 
         if (!isPlainObject(parsed)) throw new CursorUsageError('Invalid account membership response');
 
@@ -385,13 +444,12 @@ export function createCursorUsageReader(options: CursorUsageReaderOptions = {}):
                         throw new CursorUsageError('Account usage request failed');
                     }
 
-                    let parsed: unknown;
-
-                    try {
-                        parsed = await trace.wait(response.json());
-                    } catch {
-                        throw new CursorUsageError('Invalid account usage page');
-                    }
+                    const parsed = await readJsonResponse(
+                        response,
+                        maxResponseBytes,
+                        trace,
+                        'Invalid account usage page',
+                    );
 
                     if (!isPlainObject(parsed)) throw new CursorUsageError('Invalid account usage page');
 
@@ -458,14 +516,22 @@ export function createCursorUsageReader(options: CursorUsageReaderOptions = {}):
                         previousEvents = events;
 
                         for (const raw of events) {
-                            const event = asObject(raw);
+                            if (!isPlainObject(raw)) {
+                                throw new CursorUsageError('Invalid account usage event');
+                            }
+
+                            const event = raw;
 
                             if (event.tokenUsage === undefined || event.tokenUsage === null) {
                                 normalized.push(null);
                                 continue;
                             }
 
-                            const usage = asObject(event.tokenUsage);
+                            if (!isPlainObject(event.tokenUsage)) {
+                                throw new CursorUsageError('Invalid account usage totals');
+                            }
+
+                            const usage = event.tokenUsage;
 
                             for (const field of [
                                 'inputTokens',
@@ -634,7 +700,10 @@ export interface CursorAccountsReadOptions {
     retentionStartMs?: number;
     stateDir?: string;
     cacheDir?: string;
+    sessionIds?: ReadonlySet<string>;
     trace?: ReadTrace;
+    background?: boolean;
+    onRefresh?: () => void;
 }
 
 export interface CursorAccountResolution {
@@ -736,7 +805,34 @@ function selectPreferredCache(
     return fresher;
 }
 
+function canonicalPath(targetPath: string): string {
+    const resolved = resolve(targetPath);
+    const trailing: string[] = [];
+    let current = resolved;
+
+    for (;;) {
+        try {
+            const real = realpathSync(current);
+
+            return trailing.length === 0 ? real : join(real, ...trailing.reverse());
+        } catch {
+            const parent = dirname(current);
+
+            if (parent === current) return resolved;
+
+            trailing.push(basename(current));
+            current = parent;
+        }
+    }
+}
+
+const transcriptsByRecords = new WeakMap<readonly UsageRecord[], SessionTranscripts>();
+
 function sessionTranscripts(records: readonly UsageRecord[]): SessionTranscripts {
+    const cached = transcriptsByRecords.get(records);
+
+    if (cached) return cached;
+
     const bySession = new Map<string, UsageRecord[]>();
 
     for (const record of records) {
@@ -749,7 +845,7 @@ function sessionTranscripts(records: readonly UsageRecord[]): SessionTranscripts
         list.push(record);
     }
 
-    return {
+    const result: SessionTranscripts = {
         files: () => [],
         records: (session) => {
             const list = bySession.get(session);
@@ -757,6 +853,26 @@ function sessionTranscripts(records: readonly UsageRecord[]): SessionTranscripts
             return list ? [list] : [];
         },
     };
+
+    transcriptsByRecords.set(records, result);
+
+    return result;
+}
+
+function pruneCacheRecords(
+    cache: CursorAccountCache,
+    sessionIds: ReadonlySet<string> | undefined,
+    retentionStartMs: number,
+): { cache: CursorAccountCache; changed: boolean } {
+    const kept = cache.records.filter(
+        (record) =>
+            record.timestampMs >= retentionStartMs &&
+            (sessionIds === undefined || (record.sessionId.length > 0 && sessionIds.has(record.sessionId))),
+    );
+
+    if (kept.length === cache.records.length) return { cache, changed: false };
+
+    return { cache: { ...cache, records: kept }, changed: true };
 }
 
 /**
@@ -776,6 +892,8 @@ export function createCursorUsageStore(options: CursorUsageStoreOptions = {}): C
     const persistedKeys = new Set<string>();
     const failures = new Map<string, { readonly atMs: number; readonly error: string }>();
     const fetchSpans = new Map<string, number>();
+    const inFlight = new Map<string, Promise<boolean>>();
+    const refreshListeners = new Set<() => void>();
     let localSnapshot: DiskCacheSnapshot | undefined;
     let t3Snapshot: DiskCacheSnapshot | undefined;
     let persistQueue: Promise<void> = Promise.resolve();
@@ -797,9 +915,44 @@ export function createCursorUsageStore(options: CursorUsageStoreOptions = {}): C
         }
     }
 
-    async function persistLocalCache(cachePath: string, trace: ReadTrace): Promise<void> {
+    function evictAndPrune(
+        activeKeys: ReadonlySet<string>,
+        sessionIds: ReadonlySet<string> | undefined,
+        retentionStartMs: number,
+    ): boolean {
+        let changed = false;
+
+        for (const [key, cache] of localCaches) {
+            if (!activeKeys.has(key)) {
+                localCaches.delete(key);
+                failures.delete(key);
+                fetchSpans.delete(key);
+                changed = true;
+                continue;
+            }
+
+            const pruned = pruneCacheRecords(cache, sessionIds, retentionStartMs);
+
+            if (pruned.changed) {
+                localCaches.set(key, pruned.cache);
+                changed = true;
+            }
+        }
+
+        return changed;
+    }
+
+    async function persistLocalCache(
+        cachePath: string,
+        activeKeys: ReadonlySet<string>,
+        sessionIds: ReadonlySet<string> | undefined,
+        retentionStartMs: number,
+        trace: ReadTrace,
+    ): Promise<void> {
         const write = persistQueue.then(async () => {
             try {
+                evictAndPrune(activeKeys, sessionIds, retentionStartMs);
+
                 const contents = encodeCursorAccountCaches(localCaches);
 
                 await writeFileAtomically(cachePath, contents, trace);
@@ -829,7 +982,16 @@ export function createCursorUsageStore(options: CursorUsageStoreOptions = {}): C
 
     async function readAccounts(
         apiKeys: readonly string[],
-        { nowMs, retentionStartMs = 0, stateDir, cacheDir, trace = createReadTrace() }: CursorAccountsReadOptions,
+        {
+            nowMs,
+            retentionStartMs = 0,
+            stateDir,
+            cacheDir,
+            sessionIds,
+            trace = createReadTrace(),
+            background = false,
+            onRefresh,
+        }: CursorAccountsReadOptions,
     ): Promise<Map<string, CursorAccountResolution>> {
         const uniqueApiKeys = [...new Set(apiKeys)];
 
@@ -838,11 +1000,14 @@ export function createCursorUsageStore(options: CursorUsageStoreOptions = {}): C
         activeNowMs = nowMs;
 
         const writableCachePath =
-            cacheDir && (!stateDir || resolve(cacheDir) !== resolve(stateDir))
+            cacheDir && (!stateDir || canonicalPath(cacheDir) !== canonicalPath(stateDir))
                 ? join(cacheDir, CURSOR_ACCOUNT_CACHE_FILE_NAME)
                 : undefined;
 
         if (writableCachePath) await loadLocalCache(writableCachePath, trace);
+
+        const activeCredentialKeys = new Set(uniqueApiKeys.map(cursorCredentialKey));
+        let cacheDirty = evictAndPrune(activeCredentialKeys, sessionIds, retentionStartMs);
 
         const t3CachePath = stateDir ? join(stateDir, CURSOR_ACCOUNT_CACHE_FILE_NAME) : undefined;
         const t3Disk = t3CachePath ? await readDiskCache(t3CachePath, t3Snapshot, trace) : undefined;
@@ -850,7 +1015,6 @@ export function createCursorUsageStore(options: CursorUsageStoreOptions = {}): C
         if (t3Disk) t3Snapshot = t3Disk;
 
         const t3Caches = t3Disk?.caches;
-        let cacheDirty = false;
 
         interface KeyReadOutcome {
             readonly apiKey: string;
@@ -860,46 +1024,40 @@ export function createCursorUsageStore(options: CursorUsageStoreOptions = {}): C
             readonly records: readonly UsageRecord[];
         }
 
-        const readOne = async (apiKey: string): Promise<KeyReadOutcome | null> => {
-            const credentialKey = cursorCredentialKey(apiKey);
-            let base = selectPreferredCache(
-                localCaches.get(credentialKey),
-                t3Caches?.get(credentialKey),
-                retentionStartMs,
-            );
+        const cachedOutcome = (
+            apiKey: string,
+            cache: CursorAccountCache | undefined,
+            status: 'ok' | 'partial',
+        ): KeyReadOutcome | null =>
+            cache === undefined
+                ? null
+                : {
+                      apiKey,
+                      accountKey: cache.accountKey,
+                      status,
+                      fetchedAtMs: cache.fetchedAtMs,
+                      records: cache.records,
+                  };
 
-            if (base !== undefined && isCursorCacheFresh(base, nowMs, retentionStartMs)) {
-                return {
-                    apiKey,
-                    accountKey: base.accountKey,
-                    status: 'ok',
-                    fetchedAtMs: base.fetchedAtMs,
-                    records: base.records,
-                };
-            }
-
-            const recentFailure = failures.get(credentialKey);
-
-            if (recentFailure !== undefined && nowMs - recentFailure.atMs < CURSOR_ACCOUNT_TTL_MS) {
-                return base === undefined
-                    ? null
-                    : {
-                          apiKey,
-                          accountKey: base.accountKey,
-                          status: 'partial',
-                          fetchedAtMs: base.fetchedAtMs,
-                          records: base.records,
-                      };
-            }
-
+        const fetchKey = async (
+            apiKey: string,
+            credentialKey: string,
+            initialBase: CursorAccountCache | undefined,
+            fetchTrace: ReadTrace,
+        ): Promise<{ outcome: KeyReadOutcome | null; dirty: boolean; updated: boolean }> => {
+            const startedWallMs = Date.now();
+            const currentMs = () => (options.now ? options.now() : nowMs + Math.max(0, Date.now() - startedWallMs));
+            let base = initialBase;
             let checkedAccount = false;
             let span = fetchSpans.get(credentialKey) ?? Number.POSITIVE_INFINITY;
             let widening = true;
             let widened = false;
+            let dirty = false;
+            let updated = false;
 
             for (;;) {
                 const range = cursorFetchRange(base, retentionStartMs, Math.max(retentionStartMs, nowMs), span);
-                const result = await reader.readAccountUsage(apiKey, range.sinceMs, range.untilMs, trace);
+                const result = await reader.readAccountUsage(apiKey, range.sinceMs, range.untilMs, fetchTrace);
 
                 if (
                     !checkedAccount &&
@@ -909,7 +1067,7 @@ export function createCursorUsageStore(options: CursorUsageStoreOptions = {}): C
                 ) {
                     base = undefined;
                     localCaches.delete(credentialKey);
-                    cacheDirty = true;
+                    dirty = true;
                     checkedAccount = true;
                     continue;
                 }
@@ -927,19 +1085,11 @@ export function createCursorUsageStore(options: CursorUsageStoreOptions = {}): C
                     }
 
                     failures.set(credentialKey, {
-                        atMs: nowMs,
+                        atMs: currentMs(),
                         error: result.error ?? CURSOR_ACCOUNT_READ_ERROR,
                     });
 
-                    return base === undefined
-                        ? null
-                        : {
-                              apiKey,
-                              accountKey: base.accountKey,
-                              status: 'partial',
-                              fetchedAtMs: base.fetchedAtMs,
-                              records: base.records,
-                          };
+                    return { outcome: cachedOutcome(apiKey, base, 'partial'), dirty, updated };
                 }
 
                 const merged = mergeCursorFetch(
@@ -947,15 +1097,18 @@ export function createCursorUsageStore(options: CursorUsageStoreOptions = {}): C
                     result.accountKey,
                     range,
                     result.records,
-                    nowMs,
+                    currentMs(),
                     retentionStartMs,
                 );
+                const pruned = pruneCacheRecords(merged.cache, sessionIds, retentionStartMs);
 
-                base = merged.cache;
-                localCaches.set(credentialKey, merged.cache);
+                base = pruned.cache;
+                localCaches.set(credentialKey, pruned.cache);
                 failures.delete(credentialKey);
 
-                if (merged.changed || !persistedKeys.has(credentialKey)) cacheDirty = true;
+                if (merged.changed) updated = true;
+
+                if (merged.changed || pruned.changed || !persistedKeys.has(credentialKey)) dirty = true;
 
                 if (merged.cache.sinceMs <= retentionStartMs && merged.cache.untilMs >= nowMs) break;
 
@@ -969,26 +1122,176 @@ export function createCursorUsageStore(options: CursorUsageStoreOptions = {}): C
 
             fetchSpans.delete(credentialKey);
 
-            return {
-                apiKey,
-                accountKey: base.accountKey,
-                status: 'ok',
-                fetchedAtMs: base.fetchedAtMs,
-                records: base.records,
-            };
+            return { outcome: cachedOutcome(apiKey, base, 'ok'), dirty, updated };
         };
 
         const outcomes: (KeyReadOutcome | null)[] = Array.from({ length: uniqueApiKeys.length }, () => null);
-        const queue = uniqueApiKeys.entries();
-        const worker = async (): Promise<void> => {
-            for (const [index, apiKey] of queue) {
-                outcomes[index] = await readOne(apiKey);
+        const toRefresh: {
+            readonly index: number;
+            readonly apiKey: string;
+            readonly credentialKey: string;
+            readonly base: CursorAccountCache | undefined;
+        }[] = [];
+        const joinInFlight: {
+            readonly index: number;
+            readonly apiKey: string;
+            readonly credentialKey: string;
+            readonly promise: Promise<boolean>;
+        }[] = [];
+
+        for (const [index, apiKey] of uniqueApiKeys.entries()) {
+            const credentialKey = cursorCredentialKey(apiKey);
+            const base = selectPreferredCache(
+                localCaches.get(credentialKey),
+                t3Caches?.get(credentialKey),
+                retentionStartMs,
+            );
+
+            if (base !== undefined && isCursorCacheFresh(base, nowMs, retentionStartMs)) {
+                outcomes[index] = cachedOutcome(apiKey, base, 'ok');
+                continue;
             }
-        };
 
-        await Promise.all(Array.from({ length: Math.min(ACCOUNT_CONCURRENCY, uniqueApiKeys.length) }, worker));
+            const recentFailure = failures.get(credentialKey);
 
-        if (cacheDirty && writableCachePath) await persistLocalCache(writableCachePath, trace);
+            if (recentFailure !== undefined && nowMs - recentFailure.atMs < CURSOR_ACCOUNT_TTL_MS) {
+                outcomes[index] = cachedOutcome(apiKey, base, 'partial');
+                continue;
+            }
+
+            const existing = inFlight.get(credentialKey);
+
+            if (existing) {
+                if (background) {
+                    outcomes[index] = cachedOutcome(apiKey, base, 'partial');
+
+                    if (onRefresh) refreshListeners.add(onRefresh);
+                } else {
+                    joinInFlight.push({ index, apiKey, credentialKey, promise: existing });
+                }
+
+                continue;
+            }
+
+            if (background) {
+                outcomes[index] = cachedOutcome(apiKey, base, 'partial');
+
+                if (onRefresh) refreshListeners.add(onRefresh);
+            }
+
+            toRefresh.push({ index, apiKey, credentialKey, base });
+        }
+
+        if (background) {
+            if (cacheDirty && writableCachePath) {
+                await persistLocalCache(writableCachePath, activeCredentialKeys, sessionIds, retentionStartMs, trace);
+            }
+
+            if (toRefresh.length > 0) {
+                const pendingBg = toRefresh.map((item) => {
+                    let resolveItem!: (updated: boolean) => void;
+                    const promise = new Promise<boolean>((resolvePromise) => {
+                        resolveItem = resolvePromise;
+                    });
+
+                    inFlight.set(item.credentialKey, promise);
+
+                    return { ...item, resolve: resolveItem };
+                });
+                const bgQueue = pendingBg.values();
+                const bgTrace = createReadTrace();
+                let bgDirty = false;
+                let anyUpdated = false;
+                const bgWorker = async (): Promise<void> => {
+                    for (const item of bgQueue) {
+                        let updated = false;
+
+                        try {
+                            const result = await fetchKey(item.apiKey, item.credentialKey, item.base, bgTrace);
+
+                            if (result.dirty) bgDirty = true;
+
+                            updated = result.updated;
+
+                            if (updated) anyUpdated = true;
+                        } finally {
+                            inFlight.delete(item.credentialKey);
+                            item.resolve(updated);
+                        }
+                    }
+                };
+
+                void Promise.all(
+                    Array.from({ length: Math.min(ACCOUNT_CONCURRENCY, pendingBg.length) }, bgWorker),
+                ).then(async () => {
+                    if (bgDirty && writableCachePath) {
+                        await persistLocalCache(
+                            writableCachePath,
+                            activeCredentialKeys,
+                            sessionIds,
+                            retentionStartMs,
+                            bgTrace,
+                        );
+                    }
+
+                    const listeners = [...refreshListeners];
+
+                    if (inFlight.size === 0) refreshListeners.clear();
+
+                    if (anyUpdated) {
+                        for (const listener of listeners) listener();
+                    }
+                });
+            }
+        } else {
+            const pendingBlocking = toRefresh.map((item) => {
+                let resolveItem!: (updated: boolean) => void;
+                const promise = new Promise<boolean>((resolvePromise) => {
+                    resolveItem = resolvePromise;
+                });
+
+                inFlight.set(item.credentialKey, promise);
+
+                return { ...item, resolve: resolveItem };
+            });
+            const queue = pendingBlocking.values();
+            const worker = async (): Promise<void> => {
+                for (const item of queue) {
+                    let updated = false;
+
+                    try {
+                        const result = await fetchKey(item.apiKey, item.credentialKey, item.base, trace);
+
+                        outcomes[item.index] = result.outcome;
+
+                        if (result.dirty) cacheDirty = true;
+
+                        updated = result.updated;
+                    } finally {
+                        inFlight.delete(item.credentialKey);
+                        item.resolve(updated);
+                    }
+                }
+            };
+
+            await Promise.all([
+                ...Array.from({ length: Math.min(ACCOUNT_CONCURRENCY, pendingBlocking.length) }, worker),
+                ...joinInFlight.map(async ({ index, apiKey, credentialKey, promise }) => {
+                    const updated = await promise;
+                    const current = selectPreferredCache(
+                        localCaches.get(credentialKey),
+                        t3Caches?.get(credentialKey),
+                        retentionStartMs,
+                    );
+
+                    outcomes[index] = cachedOutcome(apiKey, current, updated ? 'ok' : 'partial');
+                }),
+            ]);
+
+            if (cacheDirty && writableCachePath) {
+                await persistLocalCache(writableCachePath, activeCredentialKeys, sessionIds, retentionStartMs, trace);
+            }
+        }
 
         // Deduplicate accounts across multiple API keys: prefer a fresh/ok read over a stale/cached one.
         const bestByAccount = new Map<string, KeyReadOutcome>();

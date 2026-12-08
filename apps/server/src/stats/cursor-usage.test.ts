@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'vite-plus/test';
@@ -14,7 +14,7 @@ import {
     decodeCursorAccountCaches,
     encodeCursorAccountCaches,
 } from './cursor-cache.ts';
-import { createCursorUsageReader, createCursorUsageStore, cursorRateModel } from './cursor-usage.ts';
+import { createCursorUsageReader, createCursorUsageStore } from './cursor-usage.ts';
 import type { CursorUsageReader } from './cursor-usage.ts';
 import type { UsageRecord } from './usage-record.ts';
 
@@ -36,22 +36,14 @@ function requestUrl(input: string | URL | Request): string {
     return typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
 }
 
-test('cursorRateModel strips cursor prefix, thinking/effort/fast suffixes, and prefixes xai/ for grok models', () => {
-    assert.equal(cursorRateModel('cursor-claude-sonnet-4-5-thinking-high-fast'), 'claude-sonnet-4-5');
-    assert.equal(cursorRateModel('cursor-grok-code-fast'), 'xai/grok-code');
-    assert.equal(cursorRateModel('grok-3-thinking-medium'), 'xai/grok-3');
-    assert.equal(cursorRateModel('gpt-5-xhigh'), 'gpt-5');
-    assert.equal(cursorRateModel('claude-opus-4-6-max'), 'claude-opus-4-6');
-});
-
-test('createCursorUsageReader exchanges API key with redirect:error, paginates personal and team scopes, and deduplicates overlapping boundaries', async () => {
+test('createCursorUsageReader exchanges API key with redirect:error, paginates personal and team scopes, normalizes rateModel, and deduplicates overlapping boundaries', async () => {
     const now = Date.parse('2026-10-20T12:00:00Z');
     const token = fakeJwt({ sub: 'user-sub-1', exp: Math.floor((now + 600_000) / 1000) });
     const requests: { url: string; init: RequestInit; body: Record<string, unknown> }[] = [];
 
     const sharedEvent = {
         timestamp: String(now - 5_000),
-        model: 'cursor-claude-sonnet-4-5-high',
+        model: 'cursor-claude-sonnet-4-5-thinking-high-fast',
         conversationId: 'conv-1',
         tokenUsage: {
             inputTokens: 1_000,
@@ -64,7 +56,7 @@ test('createCursorUsageReader exchanges API key with redirect:error, paginates p
     const personalPage1 = [
         {
             timestamp: String(now - 10_000),
-            model: 'cursor-grok-3-fast',
+            model: 'cursor-grok-code-fast',
             conversationId: 'conv-1',
             tokenUsage: { inputTokens: 400, outputTokens: 100, totalCents: 5 },
         },
@@ -75,17 +67,25 @@ test('createCursorUsageReader exchanges API key with redirect:error, paginates p
         sharedEvent,
         {
             timestamp: String(now - 2_000),
-            model: 'cursor-claude-sonnet-4-5',
+            model: 'claude-opus-4-6-max',
             conversationId: 'conv-2',
             tokenUsage: { inputTokens: 50, outputTokens: 25 },
         },
     ];
-    const teamEvent = {
-        timestamp: String(now - 3_000),
-        model: 'gpt-5-medium',
-        conversationId: 'conv-team',
-        tokenUsage: { inputTokens: 600, outputTokens: 150, totalCents: 8 },
-    };
+    const teamEvents = [
+        {
+            timestamp: String(now - 3_000),
+            model: 'gpt-5-xhigh',
+            conversationId: 'conv-team',
+            tokenUsage: { inputTokens: 600, outputTokens: 150, totalCents: 8 },
+        },
+        {
+            timestamp: String(now - 1_000),
+            model: 'grok-3-thinking-medium',
+            conversationId: 'conv-team',
+            tokenUsage: { inputTokens: 100, outputTokens: 20 },
+        },
+    ];
 
     const mockFetch: typeof fetch = async (input, init = {}) => {
         const url = requestUrl(input);
@@ -124,8 +124,8 @@ test('createCursorUsageReader exchanges API key with redirect:error, paginates p
             assert.equal(body.userId, 7);
 
             return jsonResponse({
-                totalUsageEventsCount: 1,
-                usageEventsDisplay: [teamEvent],
+                totalUsageEventsCount: teamEvents.length,
+                usageEventsDisplay: body.page === 1 ? teamEvents : [],
             });
         }
 
@@ -137,12 +137,12 @@ test('createCursorUsageReader exchanges API key with redirect:error, paginates p
 
     assert.equal(result.error, null);
     assert.equal(result.accountKey, createHash('sha256').update('user-sub-1').digest('hex'));
-    assert.equal(result.records.length, 4);
+    assert.equal(result.records.length, 5);
 
     const bySession = (id: string) => result.records.filter((r) => r.sessionId === id);
 
     assert.equal(bySession('conv-1').length, 2, 'overlapping boundary copy removed');
-    assert.equal(bySession('conv-1')[0]!.rateModel, 'xai/grok-3');
+    assert.equal(bySession('conv-1')[0]!.rateModel, 'xai/grok-code');
     assert.deepEqual(bySession('conv-1')[1]!.totals, {
         uncachedInputTokens: 1_000,
         cachedInputTokens: 200,
@@ -153,7 +153,9 @@ test('createCursorUsageReader exchanges API key with redirect:error, paginates p
     assert.equal(bySession('conv-1')[1]!.reportedCostUsd, 0.125);
     assert.equal(bySession('conv-1')[1]!.rateModel, 'claude-sonnet-4-5');
     assert.equal(bySession('conv-2')[0]!.reportedCostUsd, null);
+    assert.equal(bySession('conv-2')[0]!.rateModel, 'claude-opus-4-6');
     assert.equal(bySession('conv-team')[0]!.rateModel, 'gpt-5');
+    assert.equal(bySession('conv-team')[1]!.rateModel, 'xai/grok-3');
     assert.ok(result.records.every((r) => r.dedupeKey?.startsWith(`cursor-account:${result.accountKey}:`)));
 
     // Second call within 5 minutes reuses cached session without re-exchanging.
@@ -452,7 +454,9 @@ test('createCursorUsageStore paces failed fetches with 60s cooldown, narrows spa
     );
 
     const attempts: { sinceMs: number; endDate: number }[] = [];
+    let clock = now;
     const store = createCursorUsageStore({
+        now: () => clock,
         reader: {
             async readAccountUsage(_key, sinceMs, endDate) {
                 attempts.push({ sinceMs, endDate });
@@ -463,7 +467,7 @@ test('createCursorUsageStore paces failed fetches with 60s cooldown, narrows spa
     });
 
     // First attempt fails -> returns previously cached record and enters 60s cooldown.
-    const first = await store.readAccounts([apiKey], { nowMs: now, retentionStartMs, cacheDir });
+    const first = await store.readAccounts([apiKey], { nowMs: clock, retentionStartMs, cacheDir });
 
     assert.equal(attempts.length, 1);
     assert.deepEqual(first.get(apiKey)?.transcripts.records('conv-cached', { parsed: 0, records: new Map() }), [
@@ -471,8 +475,10 @@ test('createCursorUsageStore paces failed fetches with 60s cooldown, narrows spa
     ]);
 
     // Immediate retry within 60s cooldown makes zero remote calls and still returns cached records.
+    clock = now + CURSOR_ACCOUNT_TTL_MS - 1;
+
     const duringCooldown = await store.readAccounts([apiKey], {
-        nowMs: now + CURSOR_ACCOUNT_TTL_MS - 1,
+        nowMs: clock,
         retentionStartMs,
         cacheDir,
     });
@@ -486,8 +492,9 @@ test('createCursorUsageStore paces failed fetches with 60s cooldown, narrows spa
     // Retry after cooldown expires uses a narrowed span (>= CURSOR_MIN_FETCH_SPAN_MS).
     const firstSpan = attempts[0]!.endDate - attempts[0]!.sinceMs;
 
+    clock = now + CURSOR_ACCOUNT_TTL_MS;
     await store.readAccounts([apiKey], {
-        nowMs: now + CURSOR_ACCOUNT_TTL_MS,
+        nowMs: clock,
         retentionStartMs,
         cacheDir,
     });
@@ -560,6 +567,358 @@ test('createCursorUsageStore deduplicates multiple API keys for the same account
         'both keys share the winning fresh account transcripts',
     );
     assert.deepEqual(resolved.get('key-stale')?.transcripts.records('conv-shared', { parsed: 0, records: new Map() }), [
+        [freshRecord],
+    ]);
+});
+
+test('createCursorUsageReader rejects string-valued tokenUsage and oversized streamed responses without overwriting cached usage', async (t) => {
+    const cacheDir = makeTempDir(t, 'lar-malformed-cache-');
+    const now = Date.parse('2026-10-20T12:00:00Z');
+    const token = fakeJwt({ sub: 'user-malformed', exp: Math.floor((now + 600_000) / 1000) });
+    const apiKey = 'malformed-test-key';
+    const validRecord = cursorRecord({
+        timestampMs: now - 120_000,
+        sessionId: 'conv-valid',
+        dedupeKey: 'cursor-account:acct-malformed:valid:0',
+    });
+
+    writeFileSync(
+        join(cacheDir, CURSOR_ACCOUNT_CACHE_FILE_NAME),
+        encodeCursorAccountCaches(
+            new Map([
+                [
+                    cursorCredentialKey(apiKey),
+                    {
+                        accountKey: createHash('sha256').update('user-malformed').digest('hex'),
+                        sinceMs: now - 300_000,
+                        untilMs: now - 120_000,
+                        fetchedAtMs: now - 120_000,
+                        records: [validRecord],
+                    },
+                ],
+            ]),
+        ),
+    );
+
+    // String-valued tokenUsage must be rejected as an error before merging so cached usage survives.
+    const malformedStore = createCursorUsageStore({
+        now: () => now,
+        fetch: async (input) => {
+            const url = requestUrl(input);
+
+            if (url.endsWith('/auth/exchange_user_api_key')) return jsonResponse({ accessToken: token });
+
+            if (url.endsWith('/GetTeams')) return jsonResponse({ teams: [] });
+
+            if (url.endsWith('/GetMe')) return jsonResponse({ userId: 3 });
+
+            return jsonResponse({
+                totalUsageEventsCount: 1,
+                usageEventsDisplay: [
+                    {
+                        timestamp: String(now - 120_000),
+                        model: 'cursor-claude-sonnet-4-5',
+                        conversationId: 'conv-valid',
+                        tokenUsage: 'corrupted-string-usage',
+                    },
+                ],
+            });
+        },
+    });
+    const afterMalformed = await malformedStore.readAccounts([apiKey], {
+        nowMs: now,
+        retentionStartMs: now - 300_000,
+        cacheDir,
+    });
+
+    assert.deepEqual(
+        afterMalformed.get(apiKey)?.transcripts.records('conv-valid', { parsed: 0, records: new Map() }),
+        [[validRecord]],
+        'string-valued tokenUsage must not overwrite cached usage',
+    );
+
+    // Oversized streamed response without Content-Length must abort early and return an error.
+    let chunksPulled = 0;
+    const oversizedReader = createCursorUsageReader({
+        now: () => now,
+        maxResponseBytes: 4_096,
+        fetch: async (input) => {
+            const url = requestUrl(input);
+
+            if (url.endsWith('/auth/exchange_user_api_key')) return jsonResponse({ accessToken: token });
+
+            if (url.endsWith('/GetTeams')) return jsonResponse({ teams: [] });
+
+            if (url.endsWith('/GetMe')) return jsonResponse({ userId: 3 });
+
+            const stream = new ReadableStream<Uint8Array>({
+                pull(controller) {
+                    chunksPulled++;
+                    controller.enqueue(new Uint8Array(2_048).fill(65));
+                },
+            });
+
+            return new Response(stream, { status: 200 });
+        },
+    });
+    const oversized = await oversizedReader.readAccountUsage(apiKey, now - 60_000, now);
+
+    assert.equal(oversized.records.length, 0);
+    assert.ok(oversized.error !== null);
+    assert.ok(chunksPulled <= 4, `expected stream to stop early, pulled ${chunksPulled} chunks`);
+});
+
+test('createCursorUsageStore timestamps failure cooldown on completion so a 60s timeout still enforces full cooldown', async () => {
+    const start = Date.parse('2026-10-20T12:00:00Z');
+    let clock = start;
+    let calls = 0;
+    const store = createCursorUsageStore({
+        now: () => clock,
+        reader: {
+            async readAccountUsage() {
+                calls++;
+                // Simulate a request that takes 60s before timing out.
+                clock += CURSOR_ACCOUNT_TTL_MS;
+
+                return { accountKey: null, records: [], missing: false, error: 'timed out' };
+            },
+        },
+    });
+
+    await store.readAccounts(['slow-key'], { nowMs: clock, retentionStartMs: start - 60_000 });
+    assert.equal(calls, 1);
+
+    // Immediately after the 60s timeout finishes, cooldown must still block retries for another 60s.
+    await store.readAccounts(['slow-key'], {
+        nowMs: clock + CURSOR_ACCOUNT_TTL_MS - 1,
+        retentionStartMs: start - 60_000,
+    });
+    assert.equal(calls, 1, 'full 60s cooldown enforced after failure completes');
+
+    clock += CURSOR_ACCOUNT_TTL_MS;
+    await store.readAccounts(['slow-key'], { nowMs: clock, retentionStartMs: start - 60_000 });
+    assert.equal(calls, 2, 'retry allowed once full cooldown elapses after completion');
+});
+
+test('createCursorUsageStore protects T3 stateDir through symlink aliases, evicts unrelated sessions and stale accounts, and memoizes transcripts', async (t) => {
+    const stateDir = makeTempDir(t, 'lar-symlink-state-');
+    const linkParent = makeTempDir(t, 'lar-symlink-link-');
+    const symlinkCacheDir = join(linkParent, 'alias-to-t3');
+    const localCacheDir = makeTempDir(t, 'lar-evict-cache-');
+    const now = Date.parse('2026-10-20T12:00:00Z');
+    const retentionStartMs = now - 2 * REFETCH_OVERLAP_MS;
+    const activeKey = 'active-cursor-key';
+    const staleKey = 'stale-cursor-key';
+    const boardRecord = cursorRecord({
+        timestampMs: now - 10_000,
+        sessionId: 'conv-board',
+        dedupeKey: 'cursor-account:acct-evict:board:0',
+    });
+    const unrelatedRecord = cursorRecord({
+        timestampMs: now - 10_000,
+        sessionId: 'conv-unrelated',
+        dedupeKey: 'cursor-account:acct-evict:unrelated:0',
+    });
+
+    symlinkSync(stateDir, symlinkCacheDir);
+
+    const t3CachePath = join(stateDir, CURSOR_ACCOUNT_CACHE_FILE_NAME);
+    const t3Initial = encodeCursorAccountCaches(
+        new Map([
+            [
+                cursorCredentialKey(activeKey),
+                {
+                    accountKey: 'acct-evict',
+                    sinceMs: retentionStartMs - 1_000,
+                    untilMs: now - 120_000,
+                    fetchedAtMs: now - 120_000,
+                    records: [boardRecord],
+                },
+            ],
+        ]),
+    );
+
+    writeFileSync(t3CachePath, t3Initial);
+
+    const store = createCursorUsageStore({
+        now: () => now,
+        reader: {
+            async readAccountUsage() {
+                return {
+                    accountKey: 'acct-evict',
+                    records: [boardRecord, unrelatedRecord],
+                    missing: false,
+                    error: null,
+                };
+            },
+        },
+    });
+
+    // Symlink alias to stateDir must never overwrite T3's cache.
+    await store.readAccounts([activeKey], {
+        nowMs: now,
+        retentionStartMs,
+        stateDir,
+        cacheDir: symlinkCacheDir,
+        sessionIds: new Set(['conv-board']),
+    });
+    assert.equal(readFileSync(t3CachePath, 'utf8'), t3Initial, 'T3 cache untouched through symlink cacheDir');
+    assert.deepEqual(readdirSync(stateDir), [CURSOR_ACCOUNT_CACHE_FILE_NAME]);
+
+    // Repeated read within 60s TTL reuses memoized SessionTranscripts reference without fetching.
+    const firstFresh = await store.readAccounts([activeKey], {
+        nowMs: now + 5_000,
+        retentionStartMs,
+        stateDir,
+        cacheDir: symlinkCacheDir,
+        sessionIds: new Set(['conv-board']),
+    });
+    const secondFresh = await store.readAccounts([activeKey], {
+        nowMs: now + 10_000,
+        retentionStartMs,
+        stateDir,
+        cacheDir: symlinkCacheDir,
+        sessionIds: new Set(['conv-board']),
+    });
+
+    assert.equal(
+        firstFresh.get(activeKey)?.transcripts,
+        secondFresh.get(activeKey)?.transcripts,
+        'memoized SessionTranscripts reused within TTL',
+    );
+
+    // Seed local cache with a stale credential and an unrelated conversation; persistence evicts both.
+    const localCachePath = join(localCacheDir, CURSOR_ACCOUNT_CACHE_FILE_NAME);
+
+    writeFileSync(
+        localCachePath,
+        encodeCursorAccountCaches(
+            new Map([
+                [
+                    cursorCredentialKey(staleKey),
+                    {
+                        accountKey: 'acct-stale',
+                        sinceMs: retentionStartMs,
+                        untilMs: now - 120_000,
+                        fetchedAtMs: now - 120_000,
+                        records: [unrelatedRecord],
+                    },
+                ],
+                [
+                    cursorCredentialKey(activeKey),
+                    {
+                        accountKey: 'acct-evict',
+                        sinceMs: retentionStartMs,
+                        untilMs: now - 120_000,
+                        fetchedAtMs: now - 120_000,
+                        records: [boardRecord, unrelatedRecord],
+                    },
+                ],
+            ]),
+        ),
+    );
+
+    const evictingStore = createCursorUsageStore({
+        now: () => now,
+        reader: {
+            async readAccountUsage() {
+                return {
+                    accountKey: 'acct-evict',
+                    records: [boardRecord, unrelatedRecord],
+                    missing: false,
+                    error: null,
+                };
+            },
+        },
+    });
+
+    await evictingStore.readAccounts([activeKey], {
+        nowMs: now,
+        retentionStartMs,
+        cacheDir: localCacheDir,
+        sessionIds: new Set(['conv-board']),
+    });
+
+    const persisted = decodeCursorAccountCaches(JSON.parse(readFileSync(localCachePath, 'utf8')));
+
+    assert.equal(persisted.has(cursorCredentialKey(staleKey)), false, 'stale account entry evicted');
+    assert.deepEqual(
+        persisted.get(cursorCredentialKey(activeKey))?.records.map((r) => r.sessionId),
+        ['conv-board'],
+        'unrelated conversations excluded from persisted cache',
+    );
+});
+
+test('createCursorUsageStore background mode serves cached records immediately, deduplicates in-flight fetches, and notifies onRefresh', async () => {
+    const now = Date.parse('2026-10-20T12:00:00Z');
+    const freshRecord = cursorRecord({
+        timestampMs: now - 5_000,
+        sessionId: 'conv-bg',
+        dedupeKey: 'cursor-account:acct-bg:1:0',
+    });
+    let calls = 0;
+    let releaseFetch!: () => void;
+    const fetchGate = new Promise<void>((resolve) => {
+        releaseFetch = resolve;
+    });
+    const store = createCursorUsageStore({
+        now: () => now,
+        reader: {
+            async readAccountUsage() {
+                calls++;
+                await fetchGate;
+
+                return {
+                    accountKey: 'acct-bg',
+                    records: [freshRecord],
+                    missing: false,
+                    error: null,
+                };
+            },
+        },
+    });
+
+    let refreshCount = 0;
+    let resolveRefreshed!: () => void;
+    const refreshed = new Promise<void>((resolve) => {
+        resolveRefreshed = resolve;
+    });
+    const onRefresh = () => {
+        refreshCount++;
+        resolveRefreshed();
+    };
+
+    // Two concurrent background reads return immediately without awaiting the pending fetch and deduplicate to 1 fetch.
+    const first = await store.readAccounts(['bg-key'], {
+        nowMs: now,
+        retentionStartMs: now - 60_000,
+        background: true,
+        onRefresh,
+    });
+    const second = await store.readAccounts(['bg-key'], {
+        nowMs: now,
+        retentionStartMs: now - 60_000,
+        background: true,
+        onRefresh,
+    });
+
+    assert.equal(first.size, 0);
+    assert.equal(second.size, 0);
+    assert.equal(calls, 1, 'concurrent reads deduplicated to one in-flight fetch');
+    assert.equal(refreshCount, 0);
+
+    releaseFetch();
+    await refreshed;
+    assert.equal(refreshCount, 1);
+
+    const afterRefresh = await store.readAccounts(['bg-key'], {
+        nowMs: now + 1_000,
+        retentionStartMs: now - 60_000,
+        background: true,
+    });
+
+    assert.equal(calls, 1, 'now served from fresh cache without another fetch');
+    assert.deepEqual(afterRefresh.get('bg-key')?.transcripts.records('conv-bg', { parsed: 0, records: new Map() }), [
         [freshRecord],
     ]);
 });

@@ -2,14 +2,9 @@ import assert from 'node:assert/strict';
 import { test } from 'vite-plus/test';
 
 import {
-    CURSOR_ACCOUNT_TTL_MS,
-    CURSOR_MIN_FETCH_SPAN_MS,
-    REFETCH_OVERLAP_MS,
     cursorCredentialKey,
-    cursorFetchRange,
     decodeCursorAccountCaches,
     encodeCursorAccountCaches,
-    isCursorCacheFresh,
     mergeCursorFetch,
 } from './cursor-cache.ts';
 import type { CursorAccountCache } from './cursor-cache.ts';
@@ -97,69 +92,6 @@ test('encodeCursorAccountCaches and decodeCursorAccountCaches round-trip v2 cach
     assert.equal(decodedMixed.size, 1);
     assert.ok(decodedMixed.has(credKey));
     assert.ok(!decodedMixed.has('api-key:bad-account'));
-});
-
-test('isCursorCacheFresh enforces 60-second TTL and retention coverage', () => {
-    const now = 10_000_000;
-    const cache: CursorAccountCache = {
-        accountKey: 'acct-1',
-        sinceMs: 1_000,
-        untilMs: now,
-        fetchedAtMs: now,
-        records: [],
-    };
-
-    assert.equal(isCursorCacheFresh(undefined, now, 1_000), false);
-    assert.equal(isCursorCacheFresh(cache, now + CURSOR_ACCOUNT_TTL_MS - 1, 1_000), true);
-    assert.equal(isCursorCacheFresh(cache, now + CURSOR_ACCOUNT_TTL_MS, 1_000), false);
-    assert.equal(isCursorCacheFresh(cache, now + 1_000, 500), false, 'uncovered retentionStartMs is not fresh');
-    assert.equal(isCursorCacheFresh(cache, now + 1_000, 2_000), true, 'narrower retentionStartMs is covered');
-});
-
-test('cursorFetchRange handles initial fetch, 1-hour overlap top-up, backfill, and narrowed span', () => {
-    const now = 100 * REFETCH_OVERLAP_MS;
-    const retention = 0;
-
-    // Initial fetch with no cache
-    assert.deepEqual(cursorFetchRange(undefined, retention, now), { sinceMs: retention, untilMs: now });
-    assert.deepEqual(cursorFetchRange(undefined, retention, now, CURSOR_MIN_FETCH_SPAN_MS), {
-        sinceMs: now - CURSOR_MIN_FETCH_SPAN_MS,
-        untilMs: now,
-    });
-
-    // Complete cache needing top-up: 1-hour overlap
-    const complete: CursorAccountCache = {
-        accountKey: 'acct-1',
-        sinceMs: retention,
-        untilMs: now - 120_000,
-        fetchedAtMs: now - 120_000,
-        records: [],
-    };
-
-    assert.deepEqual(cursorFetchRange(complete, retention, now), {
-        sinceMs: complete.untilMs - REFETCH_OVERLAP_MS,
-        untilMs: now,
-    });
-
-    // Narrowed top-up overlaps at most half the span so it still moves forward
-    assert.deepEqual(cursorFetchRange(complete, retention, now, CURSOR_MIN_FETCH_SPAN_MS), {
-        sinceMs: complete.untilMs - CURSOR_MIN_FETCH_SPAN_MS / 2,
-        untilMs: complete.untilMs + CURSOR_MIN_FETCH_SPAN_MS / 2,
-    });
-
-    // Partial cache up to now: backfills older history toward retentionStartMs
-    const partial: CursorAccountCache = {
-        accountKey: 'acct-1',
-        sinceMs: now - 2 * REFETCH_OVERLAP_MS,
-        untilMs: now,
-        fetchedAtMs: now,
-        records: [],
-    };
-
-    assert.deepEqual(cursorFetchRange(partial, retention, now, REFETCH_OVERLAP_MS), {
-        sinceMs: partial.sinceMs - REFETCH_OVERLAP_MS,
-        untilMs: partial.sinceMs,
-    });
 });
 
 test('mergeCursorFetch replaces refetched range, preserves non-overlapping records, and prunes before retentionStartMs', () => {

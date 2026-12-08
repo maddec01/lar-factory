@@ -107,6 +107,7 @@ export function useBriefReview(
     const [composing, setComposing] = useState(false);
     const [note, setNote] = useState('');
     const [sending, setSending] = useState<'approval' | 'changes' | null>(null);
+    const [reinspecting, setReinspecting] = useState<'approval' | 'changes' | null>(null);
     const [spent, setSpent] = useState<string | null>(null);
     const [error, setError] = useState<{ message: string; members?: string } | null>(null);
     // Only the latest request's response is shown, so a superseded one never replaces the request ID and digest.
@@ -119,7 +120,11 @@ export function useBriefReview(
 
         setLoading(!!target);
 
-        if (!target || !key || !members) return setLoaded(null);
+        if (!target || !key || !members) {
+            setReinspecting(null);
+
+            return setLoaded(null);
+        }
 
         const result = await postAction<{ approval: Approval }>(
             target.asIs ? '/api/inspect-approve-as-is' : '/api/inspect-brief',
@@ -130,6 +135,7 @@ export function useBriefReview(
 
         receive(result);
         setLoading(false);
+        setReinspecting(null);
         setLoadError(result.error);
         setLoaded(result.approval ? { key, members, approval: result.approval } : null);
     }
@@ -166,7 +172,9 @@ export function useBriefReview(
     }, [rejections]);
 
     const approval = loaded && loaded.members === members ? loaded.approval : undefined;
-    const ready = !!approval && loaded?.key === key && !loading && !sending && approval.requestId !== spent;
+    const busy = sending ?? reinspecting;
+    const held = Boolean(busy || (approval && approval.requestId === spent));
+    const ready = !!approval && loaded?.key === key && !loading && !held;
     const text = note.trim();
     const over = text.length - MAX_NOTE;
 
@@ -190,12 +198,13 @@ export function useBriefReview(
             },
         );
 
-        // Spent either way: the actions stay disabled until a new request loads or the refresh replaces the record.
+        // Spent either way: the actions stay held until a new request loads or the refresh replaces the record.
         setSpent(approval.requestId);
         setSending(null);
         setError(result.error ? { message: result.error } : null);
 
         if (result.error) {
+            setReinspecting(kind);
             receive(result);
 
             return setRejections((n) => n + 1);
@@ -223,6 +232,8 @@ export function useBriefReview(
         over,
         dirty: text !== '',
         sending,
+        busy,
+        held,
         sendable: ready && !target?.asIs && text !== '' && over <= 0,
         retry: () => void inspect(),
         compose: () => setComposing(true),

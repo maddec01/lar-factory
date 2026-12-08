@@ -453,3 +453,346 @@ it('captures stage inheritance, newly added reviewer inheritance, and Antigravit
     });
     expect(snapshot.roles['reviewer:api']).toEqual(snapshot.roles.approver);
 });
+
+it('accepts idempotent finishRoleRun forms without mutating completed records and rejects real differences', async () => {
+    const { records, workId, revision } = await fixture();
+    const snapshot = records.snapshotRun(workId, revision(), {
+        ...input('run-idempotent'),
+        projectDefault: {
+            instanceId: 'antigravity',
+            model: 'gemini-4-neon',
+            options: [
+                { id: 'thought_level', value: 'medium' },
+                { id: 'alpha', value: 'one' },
+                { id: 'beta', value: true },
+            ],
+        },
+    });
+
+    records.startRoleRun(workId, revision(), {
+        runId: snapshot.runId,
+        executionId: 'attempt-idempotent',
+        role: 'implementer',
+        launchOptions: [
+            { id: 'alpha', value: 'one' },
+            { id: 'beta', value: true },
+            { id: 'thought_level', value: 'medium' },
+        ],
+        optionDefaults: [
+            { id: 'thought_level', value: 'high' },
+            { id: 'fastMode', value: false },
+        ],
+    });
+
+    const baseReport = {
+        source: 't3' as const,
+        reference: 'task-42',
+        actual: {
+            model: { instanceId: 'antigravity', model: 'gemini-4-neon' },
+            effort: 'medium',
+            options: [
+                { id: 'alpha', value: 'one' },
+                { id: 'beta', value: true },
+            ],
+        },
+    };
+    const saved = records.finishRoleRun(workId, revision(), {
+        executionId: 'attempt-idempotent',
+        result: 'completed',
+        summary: 'Implemented fix.',
+        report: baseReport,
+    });
+    const rev = revision();
+
+    // Omitted summary preserves the saved summary without mutating the record.
+    expect(
+        records.finishRoleRun(workId, rev, {
+            executionId: 'attempt-idempotent',
+            result: 'completed',
+            report: baseReport,
+        }),
+    ).toEqual(saved);
+
+    // Reordered report.actual.options matches without mutating the record.
+    expect(
+        records.finishRoleRun(workId, rev, {
+            executionId: 'attempt-idempotent',
+            result: 'completed',
+            report: {
+                ...baseReport,
+                actual: {
+                    ...baseReport.actual,
+                    options: [
+                        { id: 'beta', value: true },
+                        { id: 'alpha', value: 'one' },
+                    ],
+                },
+            },
+        }),
+    ).toEqual(saved);
+
+    // Equivalent model-suffix form matches without mutating the record.
+    expect(
+        records.finishRoleRun(workId, rev, {
+            executionId: 'attempt-idempotent',
+            result: 'completed',
+            report: {
+                ...baseReport,
+                actual: {
+                    model: { instanceId: 'antigravity', model: 'gemini-4-neon-medium' },
+                    effort: null,
+                    options: [
+                        { id: 'beta', value: true },
+                        { id: 'alpha', value: 'one' },
+                    ],
+                },
+            },
+        }),
+    ).toEqual(saved);
+
+    // Equivalent provider-default option form matches without mutating the record.
+    expect(
+        records.finishRoleRun(workId, rev, {
+            executionId: 'attempt-idempotent',
+            result: 'completed',
+            report: {
+                ...baseReport,
+                actual: {
+                    ...baseReport.actual,
+                    options: [
+                        { id: 'fastMode', value: false },
+                        { id: 'alpha', value: 'one' },
+                        { id: 'beta', value: true },
+                    ],
+                },
+            },
+        }),
+    ).toEqual(saved);
+
+    expect(revision()).toBe(rev);
+    expect(records.runSettings(workId, snapshot.runId).roleRuns).toEqual([saved]);
+
+    // Real differences still throw the immutability error.
+    for (const bad of [
+        { executionId: 'attempt-idempotent', result: 'failed' as const, failure: 'boom', report: baseReport },
+        {
+            executionId: 'attempt-idempotent',
+            result: 'completed' as const,
+            report: { ...baseReport, reference: 'other-task' },
+        },
+        {
+            executionId: 'attempt-idempotent',
+            result: 'completed' as const,
+            report: {
+                ...baseReport,
+                actual: { ...baseReport.actual, model: { instanceId: 'other', model: 'gemini-4-neon' } },
+            },
+        },
+        {
+            executionId: 'attempt-idempotent',
+            result: 'completed' as const,
+            report: {
+                ...baseReport,
+                actual: {
+                    ...baseReport.actual,
+                    model: { instanceId: 'antigravity', model: 'gemini-4-neon-high' },
+                    effort: null,
+                },
+            },
+        },
+        {
+            executionId: 'attempt-idempotent',
+            result: 'completed' as const,
+            report: {
+                ...baseReport,
+                actual: { ...baseReport.actual, effort: 'high' },
+            },
+        },
+        {
+            executionId: 'attempt-idempotent',
+            result: 'completed' as const,
+            report: {
+                ...baseReport,
+                actual: {
+                    ...baseReport.actual,
+                    options: [
+                        { id: 'alpha', value: 'one' },
+                        { id: 'beta', value: false },
+                    ],
+                },
+            },
+        },
+        {
+            executionId: 'attempt-idempotent',
+            result: 'completed' as const,
+            report: {
+                ...baseReport,
+                actual: {
+                    ...baseReport.actual,
+                    options: [
+                        { id: 'alpha', value: 'one' },
+                        { id: 'beta', value: true },
+                        { id: 'fastMode', value: true },
+                    ],
+                },
+            },
+        },
+        {
+            executionId: 'attempt-idempotent',
+            result: 'completed' as const,
+            summary: 'Different summary.',
+            report: baseReport,
+        },
+        {
+            executionId: 'attempt-idempotent',
+            result: 'completed' as const,
+            report: null,
+        },
+    ]) {
+        expect(() => records.finishRoleRun(workId, rev, bad)).toThrow('immutable');
+    }
+
+    // Differing failure on an already-failed attempt also throws the immutability error.
+    records.startRoleRun(workId, rev, {
+        runId: snapshot.runId,
+        executionId: 'attempt-failed',
+        role: 'implementer',
+    });
+    records.finishRoleRun(workId, revision(), {
+        executionId: 'attempt-failed',
+        result: 'failed',
+        failure: 'First reason.',
+        report: baseReport,
+    });
+    expect(() =>
+        records.finishRoleRun(workId, revision(), {
+            executionId: 'attempt-failed',
+            result: 'failed',
+            failure: 'Other reason.',
+            report: baseReport,
+        }),
+    ).toThrow('immutable');
+
+    // Dual advertised effort options: accept omitting a provider default without conflating different effort values.
+    const dual = records.snapshotRun(workId, revision(), {
+        ...input('run-dual-effort'),
+        projectDefault: {
+            instanceId: 'antigravity',
+            model: 'gemini-4-neon',
+            options: [],
+        },
+    });
+
+    records.startRoleRun(workId, revision(), {
+        runId: dual.runId,
+        executionId: 'attempt-dual',
+        role: 'implementer',
+        launchOptions: [],
+        optionDefaults: [
+            { id: 'reasoningEffort', value: 'low' },
+            { id: 'thought_level', value: 'high' },
+            { id: 'fastMode', value: false },
+        ],
+    });
+
+    const dualSaved = records.finishRoleRun(workId, revision(), {
+        executionId: 'attempt-dual',
+        result: 'completed',
+        report: {
+            source: 't3',
+            reference: 'task-dual',
+            actual: {
+                model: { instanceId: 'antigravity', model: 'gemini-4-neon' },
+                effort: 'high',
+                options: [
+                    { id: 'thought_level', value: 'high' },
+                    { id: 'fastMode', value: false },
+                ],
+            },
+        },
+    });
+    const dualRev = revision();
+
+    expect(
+        records.finishRoleRun(workId, dualRev, {
+            executionId: 'attempt-dual',
+            result: 'completed',
+            report: {
+                source: 't3',
+                reference: 'task-dual',
+                actual: {
+                    model: { instanceId: 'antigravity', model: 'gemini-4-neon' },
+                    effort: 'high',
+                    options: [],
+                },
+            },
+        }),
+    ).toEqual(dualSaved);
+    expect(() =>
+        records.finishRoleRun(workId, dualRev, {
+            executionId: 'attempt-dual',
+            result: 'completed',
+            report: {
+                source: 't3',
+                reference: 'task-dual',
+                actual: {
+                    model: { instanceId: 'antigravity', model: 'gemini-4-neon' },
+                    effort: 'low',
+                    options: [{ id: 'reasoningEffort', value: 'low' }],
+                },
+            },
+        }),
+    ).toThrow('immutable');
+
+    // Explicit reasoningEffort=medium with saved thought_level=high default: base and -high suffix match while preserving primary effort.
+    const dualSuffix = records.snapshotRun(workId, revision(), {
+        ...input('run-dual-suffix'),
+        projectDefault: {
+            instanceId: 'antigravity',
+            model: 'gemini-4-neon',
+            options: [{ id: 'reasoningEffort', value: 'medium' }],
+        },
+    });
+
+    records.startRoleRun(workId, revision(), {
+        runId: dualSuffix.runId,
+        executionId: 'attempt-dual-suffix',
+        role: 'implementer',
+        launchOptions: [{ id: 'reasoningEffort', value: 'medium' }],
+        optionDefaults: [
+            { id: 'reasoningEffort', value: 'low' },
+            { id: 'thought_level', value: 'high' },
+        ],
+    });
+
+    const dualSuffixSaved = records.finishRoleRun(workId, revision(), {
+        executionId: 'attempt-dual-suffix',
+        result: 'completed',
+        report: {
+            source: 't3',
+            reference: 'task-dual-suffix',
+            actual: {
+                model: { instanceId: 'antigravity', model: 'gemini-4-neon' },
+                effort: 'medium',
+                options: [],
+            },
+        },
+    });
+    const dualSuffixRev = revision();
+
+    expect(
+        records.finishRoleRun(workId, dualSuffixRev, {
+            executionId: 'attempt-dual-suffix',
+            result: 'completed',
+            report: {
+                source: 't3',
+                reference: 'task-dual-suffix',
+                actual: {
+                    model: { instanceId: 'antigravity', model: 'gemini-4-neon-high' },
+                    effort: 'medium',
+                    options: [],
+                },
+            },
+        }),
+    ).toEqual(dualSuffixSaved);
+});

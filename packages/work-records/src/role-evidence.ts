@@ -1,5 +1,9 @@
 import { isRecord, type ModelSelectionOption } from '@lar-factory/shared';
-import { executionSettingsOf, REASONING_EFFORT_OPTION_IDS } from '@lar-factory/shared/execution-target';
+import {
+    executionSettingsOf,
+    REASONING_EFFORT_OPTION_IDS,
+    reasoningEffortOption,
+} from '@lar-factory/shared/execution-target';
 import type { ExecutionModel } from '@lar-factory/shared/execution-target';
 import type { ExecutionSettings, RoleRun, RoleRunFinish } from '@lar-factory/shared/run-settings';
 
@@ -74,18 +78,8 @@ export function roleCapabilities(input: unknown): ExecutionModel[] {
     });
 }
 
-/** Accept only the requested value or saved default for each option, in reported options or as a model suffix. */
-function roleFinishMismatch(
-    attempt: RoleRun,
-    actual: ExecutionSettings,
-    actualOptions: ModelSelectionOption[],
-): string | null {
+function expectedOptionsOf(attempt: RoleRun) {
     const requested = attempt.requested;
-    const mismatch = () =>
-        `T3 execution mismatch: requested ${JSON.stringify(requested)}; reported ${JSON.stringify(actual)}. Hold this run; do not substitute a model or option.`;
-
-    if (!requested.model || !actual.model || requested.model.instanceId !== actual.model.instanceId) return mismatch();
-
     const defaults = new Map((attempt.optionDefaults ?? []).map((option) => [option.id, option.value]));
     const requestedOptions =
         attempt.launchOptions !== undefined
@@ -103,6 +97,49 @@ function roleFinishMismatch(
 
     for (const [id, value] of requestedOptions) expected.set(id, value);
 
+    return { defaults, requestedOptions, expected };
+}
+
+function matchingSuffixOptions(
+    attempt: RoleRun,
+    expected: ReadonlyMap<string, string | boolean>,
+    actualModel: string,
+): Set<string> | null {
+    const requestedModel = attempt.requested.model!.model;
+
+    if (actualModel === requestedModel) return null;
+
+    const suffixOptions = new Set<string>();
+
+    for (const [id, value] of expected) {
+        if (typeof value === 'string' && actualModel === `${requestedModel}-${value}`) suffixOptions.add(id);
+    }
+
+    if (
+        attempt.launchOptions === undefined &&
+        attempt.requested.effort !== null &&
+        actualModel === `${requestedModel}-${attempt.requested.effort}`
+    ) {
+        for (const id of EFFORT_OPTIONS) suffixOptions.add(id);
+    }
+
+    return suffixOptions;
+}
+
+/** Accept only the requested value or saved default for each option, in reported options or as a model suffix. */
+function roleFinishMismatch(
+    attempt: RoleRun,
+    actual: ExecutionSettings,
+    actualOptions: ModelSelectionOption[],
+): string | null {
+    const requested = attempt.requested;
+    const mismatch = () =>
+        `T3 execution mismatch: requested ${JSON.stringify(requested)}; reported ${JSON.stringify(actual)}. Hold this run; do not substitute a model or option.`;
+
+    if (!requested.model || !actual.model || requested.model.instanceId !== actual.model.instanceId) return mismatch();
+
+    const { requestedOptions, expected } = expectedOptionsOf(attempt);
+
     const reported = new Map(actualOptions.map((option) => [option.id, option.value]));
 
     for (const [id, value] of reported) {
@@ -115,27 +152,9 @@ function roleFinishMismatch(
         if (!expected.has(id) || expected.get(id) !== value) return mismatch();
     }
 
-    const requestedModel = requested.model.model;
-    const actualModel = actual.model.model;
-    let suffixOptions: Set<string> | null = null;
+    const suffixOptions = matchingSuffixOptions(attempt, expected, actual.model.model);
 
-    if (actualModel !== requestedModel) {
-        suffixOptions = new Set<string>();
-
-        for (const [id, value] of expected) {
-            if (typeof value === 'string' && actualModel === `${requestedModel}-${value}`) suffixOptions.add(id);
-        }
-
-        if (
-            attempt.launchOptions === undefined &&
-            requested.effort !== null &&
-            actualModel === `${requestedModel}-${requested.effort}`
-        ) {
-            for (const id of EFFORT_OPTIONS) suffixOptions.add(id);
-        }
-
-        if (suffixOptions.size === 0) return mismatch();
-    }
+    if (suffixOptions && suffixOptions.size === 0) return mismatch();
 
     const missingRequested: string[] = [];
 
@@ -152,6 +171,81 @@ function roleFinishMismatch(
     }
 
     return null;
+}
+
+function optionMap(options: readonly ModelSelectionOption[]): Map<string, string | boolean> {
+    return new Map(
+        options.filter((option) => !EFFORT_OPTIONS.has(option.id)).map((option) => [option.id, option.value]),
+    );
+}
+
+function effectiveExecutionSettings(attempt: RoleRun, actual: ExecutionSettings) {
+    const options = optionMap(actual.options);
+    let model = actual.model ? { ...actual.model } : null;
+    let effort = actual.effort;
+    const requested = attempt.requested;
+
+    if (!model || !requested.model || model.instanceId !== requested.model.instanceId)
+        return { model, effort, options };
+
+    const { defaults, expected } = expectedOptionsOf(attempt);
+    const requestedModel = requested.model.model;
+
+    const suffixIds = matchingSuffixOptions(attempt, expected, model.model);
+
+    if (suffixIds) {
+        if (suffixIds.size === 0) return { model, effort, options };
+
+        const suffixValue = model.model.slice(requestedModel.length + 1);
+
+        model = { instanceId: model.instanceId, model: requestedModel };
+
+        if (effort === null && [...suffixIds].some((id) => EFFORT_OPTIONS.has(id))) effort = suffixValue;
+
+        for (const id of suffixIds) {
+            if (!EFFORT_OPTIONS.has(id) && !options.has(id)) options.set(id, expected.get(id)!);
+        }
+    }
+
+    for (const [id, value] of defaults) {
+        if (!EFFORT_OPTIONS.has(id) && !options.has(id)) options.set(id, value);
+    }
+
+    const requestedEffort =
+        attempt.launchOptions !== undefined
+            ? (reasoningEffortOption(attempt.launchOptions)?.value ?? null)
+            : requested.effort;
+
+    if (effort === null && requestedEffort === null) {
+        const defaultEffort = reasoningEffortOption(attempt.optionDefaults)?.value;
+
+        if (typeof defaultEffort === 'string') effort = defaultEffort;
+    }
+
+    return { model, effort, options };
+}
+
+/** True when two terminal T3 reports describe the same execution for an already-ended attempt. */
+export function sameRoleReport(
+    attempt: RoleRun,
+    existing: RoleRun['report'],
+    incoming: RoleRunFinish['report'],
+): boolean {
+    if (existing === null || incoming === null) return existing === incoming;
+
+    if (existing.source !== incoming.source || existing.reference !== incoming.reference) return false;
+
+    const left = effectiveExecutionSettings(attempt, existing.actual);
+    const right = effectiveExecutionSettings(attempt, incoming.actual);
+
+    return (
+        (left.model === null) === (right.model === null) &&
+        left.model?.instanceId === right.model?.instanceId &&
+        left.model?.model === right.model?.model &&
+        left.effort === right.effort &&
+        left.options.size === right.options.size &&
+        [...left.options].every(([id, value]) => right.options.get(id) === value)
+    );
 }
 
 /** Missing or malformed evidence stays unknown and holds; only T3's terminal result can complete an attempt. */

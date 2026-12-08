@@ -10,10 +10,13 @@ reviewed work IDs and their exact Doubt packages in the task; record each
 `record-doubt` result on its reviewed work ID. Launch and finish evidence stays
 on the run owner. Save `orchestrator_capabilities`
 JSON to F first (search omitted models); the task file holds the role's brief.
-When the child finishes, run `lar-work role-finish WORK_ID --execution-id ID`
-with the same owner and T3's task result JSON on stdin (or `--file F`). A non-zero
-exit stops dispatch or acceptance of that result; follow **Recover a rejected
-role command** below. Cancel a mismatched active child. Never substitute.
+When the child finishes, check `lar-work run-settings WORK_ID --run-id RUN_ID`.
+Skip `lar-work role-finish` if that execution is already recorded as `completed`.
+Otherwise, including running or inferred-abandonment attempts, run
+`lar-work role-finish WORK_ID --execution-id ID` with the same owner and T3's
+task result JSON on stdin (or `--file F`). A non-zero exit stops dispatch or
+acceptance of that result; follow **Recover a rejected role command** below.
+Cancel a mismatched active child. Never substitute.
 
 ## Recover a rejected role command
 

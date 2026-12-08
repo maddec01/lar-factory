@@ -6,8 +6,9 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, expect, it, vi } from 'vite-plus/test';
 
+import { agentWrites } from './agent-writes.ts';
 import { readFactorySettings, writeFactorySettings } from './factory-settings.ts';
-import { roleCommand } from './role-command.ts';
+import { finishRoleAttempt, roleCommand } from './role-command.ts';
 import { openWorkRecords, workRecordsPath, type WorkRecords } from './work-records.ts';
 
 const fixtures: { dir: string; records: WorkRecords }[] = [];
@@ -843,4 +844,142 @@ it('propagates stage-inherited thought_level through role-launch and role-finish
         expect(finished.stderr).toBe('');
         expect(finished.status).toBe(0);
     }
+});
+
+it('exits 0 idempotently and preserves the saved record after a board-recorded completion, while rejecting mismatches', async () => {
+    const f = await fixture('codex', 'high', {
+        model: 'gpt-6.2-sol',
+        options: [
+            { id: 'serviceTier', value: 'priority' },
+            { id: 'cyberAccessProgram', value: 'standard' },
+        ],
+        capabilityOptions: [
+            { id: 'reasoningEffort', values: ['low', 'medium', 'high'], default: 'low' },
+            { id: 'serviceTier', values: ['default', 'priority'], default: 'default' },
+            { id: 'cyberAccessProgram', values: ['standard'], default: 'standard' },
+        ],
+    });
+    const { clientRequestId } = JSON.parse((await f.launch('implementer')).stdout);
+    const saved = f.records.finishRoleRun(f.workId, f.records.read(f.workId).revision, {
+        executionId: clientRequestId,
+        result: 'completed',
+        summary: 'Board recorded summary.',
+        report: {
+            source: 't3',
+            reference: 't3-task',
+            actual: {
+                model: { instanceId: 'codex', model: 'gpt-6.2-sol' },
+                effort: 'high',
+                options: [
+                    { id: 'serviceTier', value: 'priority' },
+                    { id: 'cyberAccessProgram', value: 'standard' },
+                ],
+            },
+        },
+    });
+    const beforeRevision = f.records.read(f.workId).revision;
+    const base = {
+        providerInstanceId: 'codex',
+        model: 'gpt-6.2-sol',
+        executedModel: 'gpt-6.2-sol',
+        options: [
+            { id: 'cyberAccessProgram', value: 'standard' },
+            { id: 'reasoningEffort', value: 'high' },
+            { id: 'serviceTier', value: 'priority' },
+        ],
+    };
+
+    // Omitted summary and reordered report options succeed idempotently without mutating the saved record.
+    const same = await f.finish(clientRequestId, reported(base));
+
+    expect(same.stderr).toBe('');
+    expect(same.status).toBe(0);
+    expect(JSON.parse(same.stdout)).toEqual(saved);
+    expect(f.records.read(f.workId).revision).toBe(beforeRevision);
+    expect(f.records.runSettings(f.workId).roleRuns.at(-1)).toEqual(saved);
+
+    // Mismatching executedModel or taskId still exits non-zero and preserves the saved record.
+    const wrongModel = await f.finish(clientRequestId, reported({ ...base, executedModel: 'gpt-6.2-astra' }));
+    const wrongTask = await f.finish(clientRequestId, reported({ ...base, taskId: 'other-task' }));
+
+    expect(wrongModel.status).toBe(1);
+    expect(wrongModel.stderr).toContain('immutable');
+    expect(wrongTask.status).toBe(1);
+    expect(wrongTask.stderr).toContain('immutable');
+    expect(f.records.read(f.workId).revision).toBe(beforeRevision);
+    expect(f.records.runSettings(f.workId).roleRuns.at(-1)).toEqual(saved);
+});
+
+it('retries finishRoleAttempt on a stale-revision race when the board records completion first', async () => {
+    const f = await fixture('codex', 'high', {
+        model: 'gpt-6.2-sol',
+        capabilityOptions: [
+            { id: 'reasoningEffort', values: ['low', 'medium', 'high'], default: 'low' },
+            { id: 'serviceTier', values: ['default', 'priority'], default: 'default' },
+        ],
+    });
+    const { clientRequestId } = JSON.parse((await f.launch('implementer')).stdout);
+    const wrapped = agentWrites(f.records);
+    let raced = false;
+    let saved: ReturnType<WorkRecords['finishRoleRun']> | undefined;
+    const racing: WorkRecords = {
+        ...wrapped,
+        read: (id) => {
+            const record = wrapped.read(id);
+
+            if (!raced && id === f.workId) {
+                raced = true;
+                saved = f.records.finishRoleRun(f.workId, record.revision, {
+                    executionId: clientRequestId,
+                    result: 'completed',
+                    summary: 'Board recorded during race.',
+                    report: {
+                        source: 't3',
+                        reference: 't3-task',
+                        actual: {
+                            model: { instanceId: 'codex', model: 'gpt-6.2-sol' },
+                            effort: 'high',
+                            options: [],
+                        },
+                    },
+                });
+            }
+
+            return record;
+        },
+    };
+    const input = reported({
+        providerInstanceId: 'codex',
+        model: 'gpt-6.2-sol',
+        executedModel: 'gpt-6.2-sol',
+        options: [
+            { id: 'reasoningEffort', value: 'high' },
+            { id: 'serviceTier', value: 'default' },
+        ],
+    });
+    const outcome = finishRoleAttempt(racing, f.workId, clientRequestId, input);
+
+    expect(raced).toBe(true);
+    expect(outcome.finish.failure).toBeUndefined();
+    expect(outcome.result).toEqual(saved);
+
+    // Concurrent non-completion conflicts (such as a branch change while running) are preserved.
+    const { clientRequestId: runningId } = JSON.parse((await f.launch('planner')).stdout);
+    let branchRaced = false;
+    const branchConflict: WorkRecords = {
+        ...wrapped,
+        read: (id) => {
+            const record = wrapped.read(id);
+
+            if (!branchRaced && id === f.workId) {
+                branchRaced = true;
+                f.records.setBuildBranch(f.workId, record.revision, 'feat/other-branch');
+            }
+
+            return record;
+        },
+    };
+
+    expect(() => finishRoleAttempt(branchConflict, f.workId, runningId, input)).toThrow(/buildBranch|revision/i);
+    expect(f.records.runSettings(f.workId).roleRuns.at(-1)?.result).toBe('running');
 });

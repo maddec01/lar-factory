@@ -3,6 +3,7 @@ import {
     azureReadOnlyLines,
     frozenBuildMethodLine,
     frozenRetroLine,
+    type RoleRun,
     type RoleRunInput,
     type RunLaunch,
     type RunSettings,
@@ -15,7 +16,7 @@ import { parseArgs } from 'node:util';
 import { agentWrites } from './agent-writes.ts';
 import { refreshBoards } from './board-refresh.ts';
 import { roleCapabilities, roleFinish } from './role-evidence.ts';
-import { openWorkRecords, workRecordsPath, type WorkRecords } from './work-records.ts';
+import { openWorkRecords, WorkRecordError, workRecordsPath, type WorkRecords } from './work-records.ts';
 
 const shellPath = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 const json = (path: string) => JSON.parse(readFileSync(path === '-' ? 0 : path, 'utf8')) as unknown;
@@ -87,7 +88,7 @@ function preamble(records: WorkRecords, snapshot: RunSettings, role: string, dat
         ...(earlier || snapshot.kind === 'build' ? [frozenBuildMethodLine(snapshot), frozenRetroLine(snapshot)] : []),
         ...(earlier
             ? [
-                  `For every child role, use lar-work role-launch ${snapshot.workId} --run-id ${snapshot.runId} --role ROLE --capabilities F --task F and pass its JSON to delegate_task unchanged. Call orchestrator_capabilities first (search omitted models) and save its JSON as the capabilities file. On completion, pass T3's task result JSON to lar-work role-finish ${snapshot.workId} --execution-id ID. On a non-zero exit, follow shared/orchestration.md#recover-a-rejected-role-command; cancel a mismatched active child.`,
+                  `For every child role, use lar-work role-launch ${snapshot.workId} --run-id ${snapshot.runId} --role ROLE --capabilities F --task F and pass its JSON to delegate_task unchanged. Call orchestrator_capabilities first (search omitted models) and save its JSON as the capabilities file. On completion, check lar-work run-settings ${snapshot.workId} --run-id ${snapshot.runId} and skip lar-work role-finish if that execution is already recorded as completed; otherwise, including running or inferred-abandonment attempts, pass T3's task result JSON to lar-work role-finish ${snapshot.workId} --execution-id ID. On a non-zero exit, follow shared/orchestration.md#recover-a-rejected-role-command; cancel a mismatched active child.`,
                   `Select reviewers with --run-id ${snapshot.runId}; carry runId and selection evidence into review records.`,
               ]
             : []),
@@ -97,6 +98,41 @@ function preamble(records: WorkRecords, snapshot: RunSettings, role: string, dat
             .map((reviewer) => reviewer.instructions.text),
         '<!-- factory-runtime:end -->',
     ].join('\n');
+}
+
+/** Re-read once on a concurrent board completion so idempotency compares against the current revision. */
+export function finishRoleAttempt(records: WorkRecords, workId: string, executionId: string, input: unknown) {
+    const findAttempt = () => {
+        const attempt = records.runSettings(workId).roleRuns.find((run) => run.executionId === executionId);
+
+        if (!attempt) throw new Error('No such role execution belongs to this work record.');
+
+        return attempt;
+    };
+    const tryFinish = (attempt: RoleRun) => {
+        const finish = roleFinish(attempt, input);
+
+        return { finish, result: records.finishRoleRun(workId, records.read(workId).revision, finish) };
+    };
+    const initial = findAttempt();
+
+    try {
+        try {
+            return tryFinish(initial);
+        } catch (error) {
+            if (error instanceof WorkRecordError && error.code === 'stale-revision') {
+                const latest = findAttempt();
+
+                if (latest.result === 'completed') return tryFinish(latest);
+            }
+
+            throw error;
+        }
+    } catch (error) {
+        throw new Error(
+            `Agent hold: ${(error as Error).message} Retry role-finish with the matching terminal T3 result.`,
+        );
+    }
 }
 
 /** Mechanical local orchestration. No tracker synchronization, T3 calls or shell execution. */
@@ -136,12 +172,6 @@ export async function roleCommand(command: string, args: string[]): Promise<numb
         };
 
         if (command === 'role-finish') {
-            const attempt = records
-                .runSettings(workId)
-                .roleRuns.find((run) => run.executionId === values['execution-id']);
-
-            if (!attempt) throw new Error('No such role execution belongs to this work record.');
-
             let input: unknown;
 
             try {
@@ -150,16 +180,7 @@ export async function roleCommand(command: string, args: string[]): Promise<numb
                 input = null;
             }
 
-            const finish = roleFinish(attempt, input);
-            let result;
-
-            try {
-                result = records.finishRoleRun(workId, revision(), finish);
-            } catch (error) {
-                throw new Error(
-                    `Agent hold: ${(error as Error).message} Retry role-finish with the matching terminal T3 result.`,
-                );
-            }
+            const { finish, result } = finishRoleAttempt(records, workId, values['execution-id']!, input);
 
             if (finish.failure)
                 throw new Error(

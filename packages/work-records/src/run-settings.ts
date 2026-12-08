@@ -13,6 +13,7 @@ import type {
 import { WorkRecordError, type Database } from './database.ts';
 import { readFactorySettings } from './factory-settings.ts';
 import { resolveTestRuntime } from './project-runtime.ts';
+import { sameRoleReport } from './role-evidence.ts';
 import { recordRolePhase } from './role-phases.ts';
 import {
     captureRunSettings,
@@ -357,10 +358,10 @@ export function runSettingsRecords(
 
                 if (old.endedAt !== null && !recovery) {
                     if (
-                        JSON.stringify(old.report) !== JSON.stringify(report) ||
+                        !sameRoleReport(old, old.report, report) ||
                         old.result !== input.result ||
                         old.failure !== failure ||
-                        old.summary !== summary
+                        (summary !== undefined && old.summary !== summary)
                     )
                         invalidRun('A completed role execution is immutable; record a new attempt.');
 

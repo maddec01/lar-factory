@@ -10,7 +10,7 @@
 // without throwing or logging credentials.
 
 import { createHash, randomUUID } from 'node:crypto';
-import { realpathSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 
@@ -41,6 +41,7 @@ const DEFAULT_PAGE_SIZE = 1000;
 const DEFAULT_PAGE_TIMEOUT_MS = 10_000;
 const DEFAULT_OVERALL_TIMEOUT_MS = 60_000;
 const DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+const DEFAULT_MAX_REFRESH_BYTES = 32 * 1024 * 1024;
 const MAX_SESSION_TTL_MS = 5 * 60_000;
 const SESSION_EXPIRY_BUFFER_MS = 30_000;
 const MAX_CACHED_SESSIONS = 16;
@@ -63,6 +64,7 @@ export interface CursorUsageReaderOptions {
     pageTimeoutMs?: number;
     overallTimeoutMs?: number;
     maxResponseBytes?: number;
+    maxRefreshBytes?: number;
 }
 
 export interface CursorUsageReader {
@@ -171,9 +173,14 @@ function requestSignal(overall: AbortSignal, timeoutMs: number): AbortSignal {
     return AbortSignal.any([overall, AbortSignal.timeout(timeoutMs)]);
 }
 
+interface ByteBudget {
+    remaining: number;
+}
+
 async function readJsonResponse(
     response: Response,
     maxBytes: number,
+    budget: ByteBudget,
     trace: ReadTrace,
     errorMessage: string,
 ): Promise<unknown> {
@@ -182,7 +189,7 @@ async function readJsonResponse(
     if (contentLengthHeader !== null) {
         const declared = Number(contentLengthHeader);
 
-        if (Number.isFinite(declared) && declared > maxBytes) {
+        if (Number.isFinite(declared) && (declared > maxBytes || declared > budget.remaining)) {
             await response.body?.cancel().catch(() => {});
             throw new CursorUsageError('Account usage response too large');
         }
@@ -193,10 +200,13 @@ async function readJsonResponse(
     if (!body) {
         try {
             const text = await trace.wait(response.text());
+            const bytes = Buffer.byteLength(text, 'utf8');
 
-            if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+            if (bytes > maxBytes || bytes > budget.remaining) {
                 throw new CursorUsageError('Account usage response too large');
             }
+
+            budget.remaining -= bytes;
 
             return JSON.parse(text);
         } catch (err) {
@@ -219,8 +229,9 @@ async function readJsonResponse(
             if (!value) continue;
 
             totalBytes += value.byteLength;
+            budget.remaining -= value.byteLength;
 
-            if (totalBytes > maxBytes) {
+            if (totalBytes > maxBytes || budget.remaining < 0) {
                 await reader.cancel().catch(() => {});
                 throw new CursorUsageError('Account usage response too large');
             }
@@ -246,9 +257,15 @@ export function createCursorUsageReader(options: CursorUsageReaderOptions = {}):
     const pageTimeoutMs = options.pageTimeoutMs ?? DEFAULT_PAGE_TIMEOUT_MS;
     const overallTimeoutMs = options.overallTimeoutMs ?? DEFAULT_OVERALL_TIMEOUT_MS;
     const maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
+    const maxRefreshBytes = options.maxRefreshBytes ?? DEFAULT_MAX_REFRESH_BYTES;
     const sessions = new Map<string, CachedSession>();
 
-    async function exchangeApiKey(apiKey: string, overall: AbortSignal, trace: ReadTrace): Promise<string> {
+    async function exchangeApiKey(
+        apiKey: string,
+        overall: AbortSignal,
+        budget: ByteBudget,
+        trace: ReadTrace,
+    ): Promise<string> {
         const response = await trace.wait(
             fetchFn(`${DEFAULT_CURSOR_API_ENDPOINT}/auth/exchange_user_api_key`, {
                 method: 'POST',
@@ -264,7 +281,13 @@ export function createCursorUsageReader(options: CursorUsageReaderOptions = {}):
 
         if (response.status < 200 || response.status >= 300) throw new CursorUsageError('API key exchange failed');
 
-        const parsed = await readJsonResponse(response, maxResponseBytes, trace, 'Invalid API key exchange response');
+        const parsed = await readJsonResponse(
+            response,
+            maxResponseBytes,
+            budget,
+            trace,
+            'Invalid API key exchange response',
+        );
 
         if (!isPlainObject(parsed) || typeof parsed.accessToken !== 'string' || !parsed.accessToken) {
             throw new CursorUsageError('Invalid API key exchange response');
@@ -277,6 +300,7 @@ export function createCursorUsageReader(options: CursorUsageReaderOptions = {}):
         accessToken: string,
         method: string,
         overall: AbortSignal,
+        budget: ByteBudget,
         trace: ReadTrace,
     ): Promise<Record<string, unknown>> {
         const response = await trace.wait(
@@ -297,7 +321,13 @@ export function createCursorUsageReader(options: CursorUsageReaderOptions = {}):
             throw new CursorUsageError('Account membership request failed');
         }
 
-        const parsed = await readJsonResponse(response, maxResponseBytes, trace, 'Invalid account membership response');
+        const parsed = await readJsonResponse(
+            response,
+            maxResponseBytes,
+            budget,
+            trace,
+            'Invalid account membership response',
+        );
 
         if (!isPlainObject(parsed)) throw new CursorUsageError('Invalid account membership response');
 
@@ -308,14 +338,19 @@ export function createCursorUsageReader(options: CursorUsageReaderOptions = {}):
         return parsed;
     }
 
-    async function getSession(apiKey: string, overall: AbortSignal, trace: ReadTrace): Promise<CachedSession> {
+    async function getSession(
+        apiKey: string,
+        overall: AbortSignal,
+        budget: ByteBudget,
+        trace: ReadTrace,
+    ): Promise<CachedSession> {
         const cached = sessions.get(apiKey);
 
         if (cached && cached.expiresAtMs > now()) return cached;
 
         if (cached) sessions.delete(apiKey);
 
-        const accessToken = await exchangeApiKey(apiKey, overall, trace);
+        const accessToken = await exchangeApiKey(apiKey, overall, budget, trace);
         const authentication = decodeJwtPayload(accessToken);
         const subject = authentication.sub;
 
@@ -323,8 +358,8 @@ export function createCursorUsageReader(options: CursorUsageReaderOptions = {}):
 
         const accountKey = sha256Hex(subject);
         const [teamsBody, meBody] = await Promise.all([
-            membershipRequest(accessToken, 'GetTeams', overall, trace),
-            membershipRequest(accessToken, 'GetMe', overall, trace),
+            membershipRequest(accessToken, 'GetTeams', overall, budget, trace),
+            membershipRequest(accessToken, 'GetMe', overall, budget, trace),
         ]);
 
         const rawTeams = teamsBody.teams;
@@ -397,7 +432,8 @@ export function createCursorUsageReader(options: CursorUsageReaderOptions = {}):
                 throw new CursorUsageError('Invalid date window');
             }
 
-            const session = await getSession(apiKey, overall.signal, trace);
+            const budget: ByteBudget = { remaining: maxRefreshBytes };
+            const session = await getSession(apiKey, overall.signal, budget, trace);
             const { accessToken, teamIds, userId } = session;
 
             accountKey = session.accountKey;
@@ -447,6 +483,7 @@ export function createCursorUsageReader(options: CursorUsageReaderOptions = {}):
                     const parsed = await readJsonResponse(
                         response,
                         maxResponseBytes,
+                        budget,
                         trace,
                         'Invalid account usage page',
                     );
@@ -805,25 +842,84 @@ function selectPreferredCache(
     return fresher;
 }
 
-function canonicalPath(targetPath: string): string {
+interface PathAnchor {
+    readonly dev: bigint;
+    readonly ino: bigint;
+    readonly trailing: readonly string[];
+}
+
+function resolvePathAnchor(targetPath: string): PathAnchor | undefined {
     const resolved = resolve(targetPath);
     const trailing: string[] = [];
     let current = resolved;
 
     for (;;) {
         try {
-            const real = realpathSync(current);
+            const info = statSync(current, { bigint: true });
 
-            return trailing.length === 0 ? real : join(real, ...trailing.reverse());
+            return {
+                dev: info.dev,
+                ino: info.ino,
+                trailing: trailing.reverse(),
+            };
         } catch {
             const parent = dirname(current);
 
-            if (parent === current) return resolved;
+            if (parent === current) return undefined;
 
             trailing.push(basename(current));
             current = parent;
         }
     }
+}
+
+function isSameDirectory(firstPath: string, secondPath: string): boolean {
+    const first = resolvePathAnchor(firstPath);
+    const second = resolvePathAnchor(secondPath);
+
+    if (first && second) {
+        if (first.dev !== second.dev || first.ino !== second.ino) return false;
+
+        if (first.trailing.length !== second.trailing.length) return false;
+
+        return first.trailing.every(
+            (segment, index) => segment.toLowerCase() === second.trailing[index]!.toLowerCase(),
+        );
+    }
+
+    return resolve(firstPath) === resolve(secondPath);
+}
+
+function hasUncoveredSession(
+    covered: ReadonlySet<string> | undefined,
+    requested: ReadonlySet<string> | undefined,
+): boolean {
+    if (covered === undefined) return false;
+
+    if (requested === undefined) return true;
+
+    for (const sessionId of requested) {
+        if (sessionId.length > 0 && !covered.has(sessionId)) return true;
+    }
+
+    return false;
+}
+
+function intersectSessionSets(
+    covered: ReadonlySet<string> | undefined,
+    retained: ReadonlySet<string> | undefined,
+): Set<string> | undefined {
+    if (retained === undefined) return covered === undefined ? undefined : new Set(covered);
+
+    if (covered === undefined) return new Set(retained);
+
+    const next = new Set<string>();
+
+    for (const sessionId of covered) {
+        if (retained.has(sessionId)) next.add(sessionId);
+    }
+
+    return next;
 }
 
 const transcriptsByRecords = new WeakMap<readonly UsageRecord[], SessionTranscripts>();
@@ -889,11 +985,15 @@ export function createCursorUsageStore(options: CursorUsageStoreOptions = {}): C
             now: options.now ?? (() => activeNowMs),
         });
     const localCaches = new Map<string, CursorAccountCache>();
+    const coveredSessions = new Map<string, Set<string>>();
     const persistedKeys = new Set<string>();
     const failures = new Map<string, { readonly atMs: number; readonly error: string }>();
     const fetchSpans = new Map<string, number>();
     const inFlight = new Map<string, Promise<boolean>>();
     const refreshListeners = new Set<() => void>();
+    let latestActiveKeys: ReadonlySet<string> = new Set();
+    let latestSessionIds: ReadonlySet<string> | undefined;
+    let latestRetentionStartMs = 0;
     let localSnapshot: DiskCacheSnapshot | undefined;
     let t3Snapshot: DiskCacheSnapshot | undefined;
     let persistQueue: Promise<void> = Promise.resolve();
@@ -911,47 +1011,60 @@ export function createCursorUsageStore(options: CursorUsageStoreOptions = {}): C
             const existing = localCaches.get(key);
             const preferred = selectPreferredCache(existing, cache, 0);
 
-            if (preferred) localCaches.set(key, preferred);
+            if (preferred) {
+                localCaches.set(key, preferred);
+
+                if (preferred === cache && latestSessionIds !== undefined && !coveredSessions.has(key)) {
+                    const diskSessions = new Set<string>();
+
+                    for (const record of cache.records) {
+                        if (record.sessionId.length > 0) diskSessions.add(record.sessionId);
+                    }
+
+                    coveredSessions.set(key, diskSessions);
+                }
+            }
         }
     }
 
-    function evictAndPrune(
-        activeKeys: ReadonlySet<string>,
-        sessionIds: ReadonlySet<string> | undefined,
-        retentionStartMs: number,
-    ): boolean {
+    function evictAndPrune(): boolean {
         let changed = false;
 
         for (const [key, cache] of localCaches) {
-            if (!activeKeys.has(key)) {
+            if (!latestActiveKeys.has(key)) {
                 localCaches.delete(key);
+                coveredSessions.delete(key);
                 failures.delete(key);
                 fetchSpans.delete(key);
                 changed = true;
                 continue;
             }
 
-            const pruned = pruneCacheRecords(cache, sessionIds, retentionStartMs);
+            const pruned = pruneCacheRecords(cache, latestSessionIds, latestRetentionStartMs);
 
             if (pruned.changed) {
                 localCaches.set(key, pruned.cache);
                 changed = true;
             }
+
+            if (latestSessionIds !== undefined) {
+                const narrowed = intersectSessionSets(coveredSessions.get(key), latestSessionIds);
+
+                if (narrowed !== undefined) coveredSessions.set(key, narrowed);
+            }
+        }
+
+        for (const key of persistedKeys) {
+            if (!latestActiveKeys.has(key)) changed = true;
         }
 
         return changed;
     }
 
-    async function persistLocalCache(
-        cachePath: string,
-        activeKeys: ReadonlySet<string>,
-        sessionIds: ReadonlySet<string> | undefined,
-        retentionStartMs: number,
-        trace: ReadTrace,
-    ): Promise<void> {
+    async function persistLocalCache(cachePath: string, trace: ReadTrace): Promise<void> {
         const write = persistQueue.then(async () => {
             try {
-                evictAndPrune(activeKeys, sessionIds, retentionStartMs);
+                evictAndPrune();
 
                 const contents = encodeCursorAccountCaches(localCaches);
 
@@ -994,20 +1107,27 @@ export function createCursorUsageStore(options: CursorUsageStoreOptions = {}): C
         }: CursorAccountsReadOptions,
     ): Promise<Map<string, CursorAccountResolution>> {
         const uniqueApiKeys = [...new Set(apiKeys)];
-
-        if (uniqueApiKeys.length === 0) return new Map();
+        const activeCredentialKeys = new Set(uniqueApiKeys.map(cursorCredentialKey));
 
         activeNowMs = nowMs;
+        latestActiveKeys = activeCredentialKeys;
+        latestSessionIds = sessionIds === undefined ? undefined : new Set(sessionIds);
+        latestRetentionStartMs = retentionStartMs;
 
         const writableCachePath =
-            cacheDir && (!stateDir || canonicalPath(cacheDir) !== canonicalPath(stateDir))
+            cacheDir && (!stateDir || !isSameDirectory(cacheDir, stateDir))
                 ? join(cacheDir, CURSOR_ACCOUNT_CACHE_FILE_NAME)
                 : undefined;
 
         if (writableCachePath) await loadLocalCache(writableCachePath, trace);
 
-        const activeCredentialKeys = new Set(uniqueApiKeys.map(cursorCredentialKey));
-        let cacheDirty = evictAndPrune(activeCredentialKeys, sessionIds, retentionStartMs);
+        let cacheDirty = evictAndPrune();
+
+        if (uniqueApiKeys.length === 0) {
+            if (cacheDirty && writableCachePath) await persistLocalCache(writableCachePath, trace);
+
+            return new Map();
+        }
 
         const t3CachePath = stateDir ? join(stateDir, CURSOR_ACCOUNT_CACHE_FILE_NAME) : undefined;
         const t3Disk = t3CachePath ? await readDiskCache(t3CachePath, t3Snapshot, trace) : undefined;
@@ -1043,11 +1163,13 @@ export function createCursorUsageStore(options: CursorUsageStoreOptions = {}): C
             apiKey: string,
             credentialKey: string,
             initialBase: CursorAccountCache | undefined,
+            needsBackfill: boolean,
             fetchTrace: ReadTrace,
         ): Promise<{ outcome: KeyReadOutcome | null; dirty: boolean; updated: boolean }> => {
             const startedWallMs = Date.now();
             const currentMs = () => (options.now ? options.now() : nowMs + Math.max(0, Date.now() - startedWallMs));
             let base = initialBase;
+            let coverageBase = needsBackfill ? undefined : initialBase;
             let checkedAccount = false;
             let span = fetchSpans.get(credentialKey) ?? Number.POSITIVE_INFINITY;
             let widening = true;
@@ -1056,8 +1178,16 @@ export function createCursorUsageStore(options: CursorUsageStoreOptions = {}): C
             let updated = false;
 
             for (;;) {
-                const range = cursorFetchRange(base, retentionStartMs, Math.max(retentionStartMs, nowMs), span);
+                if (!latestActiveKeys.has(credentialKey)) {
+                    return { outcome: null, dirty: false, updated: false };
+                }
+
+                const range = cursorFetchRange(coverageBase, retentionStartMs, Math.max(retentionStartMs, nowMs), span);
                 const result = await reader.readAccountUsage(apiKey, range.sinceMs, range.untilMs, fetchTrace);
+
+                if (!latestActiveKeys.has(credentialKey)) {
+                    return { outcome: null, dirty: false, updated: false };
+                }
 
                 if (
                     !checkedAccount &&
@@ -1066,7 +1196,9 @@ export function createCursorUsageStore(options: CursorUsageStoreOptions = {}): C
                     result.accountKey !== base.accountKey
                 ) {
                     base = undefined;
+                    coverageBase = undefined;
                     localCaches.delete(credentialKey);
+                    coveredSessions.delete(credentialKey);
                     dirty = true;
                     checkedAccount = true;
                     continue;
@@ -1092,17 +1224,22 @@ export function createCursorUsageStore(options: CursorUsageStoreOptions = {}): C
                     return { outcome: cachedOutcome(apiKey, base, 'partial'), dirty, updated };
                 }
 
+                const fetchedAtMs = currentMs();
                 const merged = mergeCursorFetch(
                     base,
                     result.accountKey,
                     range,
                     result.records,
-                    currentMs(),
+                    fetchedAtMs,
                     retentionStartMs,
                 );
-                const pruned = pruneCacheRecords(merged.cache, sessionIds, retentionStartMs);
+                const coverageMerged = needsBackfill
+                    ? mergeCursorFetch(coverageBase, result.accountKey, range, [], fetchedAtMs, retentionStartMs)
+                    : merged;
+                const pruned = pruneCacheRecords(merged.cache, latestSessionIds, retentionStartMs);
 
                 base = pruned.cache;
+                coverageBase = coverageMerged.cache;
                 localCaches.set(credentialKey, pruned.cache);
                 failures.delete(credentialKey);
 
@@ -1110,7 +1247,7 @@ export function createCursorUsageStore(options: CursorUsageStoreOptions = {}): C
 
                 if (merged.changed || pruned.changed || !persistedKeys.has(credentialKey)) dirty = true;
 
-                if (merged.cache.sinceMs <= retentionStartMs && merged.cache.untilMs >= nowMs) break;
+                if (coverageBase.sinceMs <= retentionStartMs && coverageBase.untilMs >= nowMs) break;
 
                 widened = widening && Number.isFinite(span);
 
@@ -1118,6 +1255,19 @@ export function createCursorUsageStore(options: CursorUsageStoreOptions = {}): C
                     span *= 2;
                     fetchSpans.set(credentialKey, span);
                 }
+            }
+
+            if (!latestActiveKeys.has(credentialKey)) {
+                return { outcome: null, dirty: false, updated: false };
+            }
+
+            if (needsBackfill || !coveredSessions.has(credentialKey)) {
+                if (latestSessionIds === undefined) coveredSessions.delete(credentialKey);
+                else coveredSessions.set(credentialKey, new Set(latestSessionIds));
+            } else if (latestSessionIds !== undefined) {
+                const narrowed = intersectSessionSets(coveredSessions.get(credentialKey), latestSessionIds);
+
+                if (narrowed !== undefined) coveredSessions.set(credentialKey, narrowed);
             }
 
             fetchSpans.delete(credentialKey);
@@ -1131,6 +1281,7 @@ export function createCursorUsageStore(options: CursorUsageStoreOptions = {}): C
             readonly apiKey: string;
             readonly credentialKey: string;
             readonly base: CursorAccountCache | undefined;
+            readonly needsBackfill: boolean;
         }[] = [];
         const joinInFlight: {
             readonly index: number;
@@ -1141,13 +1292,21 @@ export function createCursorUsageStore(options: CursorUsageStoreOptions = {}): C
 
         for (const [index, apiKey] of uniqueApiKeys.entries()) {
             const credentialKey = cursorCredentialKey(apiKey);
-            const base = selectPreferredCache(
-                localCaches.get(credentialKey),
-                t3Caches?.get(credentialKey),
-                retentionStartMs,
-            );
+            const localCache = localCaches.get(credentialKey);
+            const t3Cache = t3Caches?.get(credentialKey);
+            const localIncomplete =
+                localCache !== undefined && hasUncoveredSession(coveredSessions.get(credentialKey), sessionIds);
+            const t3CoversRange = t3Cache !== undefined && t3Cache.sinceMs <= retentionStartMs;
+            const base =
+                localIncomplete && t3CoversRange
+                    ? t3Cache
+                    : selectPreferredCache(localCache, t3Cache, retentionStartMs);
+            const needsBackfill =
+                base !== undefined &&
+                base !== t3Cache &&
+                hasUncoveredSession(coveredSessions.get(credentialKey), sessionIds);
 
-            if (base !== undefined && isCursorCacheFresh(base, nowMs, retentionStartMs)) {
+            if (base !== undefined && !needsBackfill && isCursorCacheFresh(base, nowMs, retentionStartMs)) {
                 outcomes[index] = cachedOutcome(apiKey, base, 'ok');
                 continue;
             }
@@ -1179,12 +1338,12 @@ export function createCursorUsageStore(options: CursorUsageStoreOptions = {}): C
                 if (onRefresh) refreshListeners.add(onRefresh);
             }
 
-            toRefresh.push({ index, apiKey, credentialKey, base });
+            toRefresh.push({ index, apiKey, credentialKey, base, needsBackfill });
         }
 
         if (background) {
             if (cacheDirty && writableCachePath) {
-                await persistLocalCache(writableCachePath, activeCredentialKeys, sessionIds, retentionStartMs, trace);
+                await persistLocalCache(writableCachePath, trace);
             }
 
             if (toRefresh.length > 0) {
@@ -1207,7 +1366,13 @@ export function createCursorUsageStore(options: CursorUsageStoreOptions = {}): C
                         let updated = false;
 
                         try {
-                            const result = await fetchKey(item.apiKey, item.credentialKey, item.base, bgTrace);
+                            const result = await fetchKey(
+                                item.apiKey,
+                                item.credentialKey,
+                                item.base,
+                                item.needsBackfill,
+                                bgTrace,
+                            );
 
                             if (result.dirty) bgDirty = true;
 
@@ -1225,13 +1390,7 @@ export function createCursorUsageStore(options: CursorUsageStoreOptions = {}): C
                     Array.from({ length: Math.min(ACCOUNT_CONCURRENCY, pendingBg.length) }, bgWorker),
                 ).then(async () => {
                     if (bgDirty && writableCachePath) {
-                        await persistLocalCache(
-                            writableCachePath,
-                            activeCredentialKeys,
-                            sessionIds,
-                            retentionStartMs,
-                            bgTrace,
-                        );
+                        await persistLocalCache(writableCachePath, bgTrace);
                     }
 
                     const listeners = [...refreshListeners];
@@ -1260,7 +1419,13 @@ export function createCursorUsageStore(options: CursorUsageStoreOptions = {}): C
                     let updated = false;
 
                     try {
-                        const result = await fetchKey(item.apiKey, item.credentialKey, item.base, trace);
+                        const result = await fetchKey(
+                            item.apiKey,
+                            item.credentialKey,
+                            item.base,
+                            item.needsBackfill,
+                            trace,
+                        );
 
                         outcomes[item.index] = result.outcome;
 
@@ -1289,7 +1454,7 @@ export function createCursorUsageStore(options: CursorUsageStoreOptions = {}): C
             ]);
 
             if (cacheDirty && writableCachePath) {
-                await persistLocalCache(writableCachePath, activeCredentialKeys, sessionIds, retentionStartMs, trace);
+                await persistLocalCache(writableCachePath, trace);
             }
         }
 

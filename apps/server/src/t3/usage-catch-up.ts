@@ -117,6 +117,11 @@ export function createUsageCatchUp({
         void nextTurn().then(() => loopTrace.span('usage catch-up', () => advance()));
     };
 
+    const onCursorRefresh = () => {
+        sources.onCursorRefresh?.();
+        requestCursorRefresh();
+    };
+
     const unread = ({ reads }: ThreadReads) => [...reads.values()].some((read) => read === 'never');
     const unwarmed = ({ reads, observed }: ThreadReads) =>
         [...reads].some(([id, read]) => read !== 'never' && warmed.get(id) !== observed.has(id));
@@ -146,10 +151,7 @@ export function createUsageCatchUp({
             const reads = await readT3Stats(
                 {
                     ...sources,
-                    onCursorRefresh: () => {
-                        sources.onCursorRefresh?.();
-                        requestCursorRefresh();
-                    },
+                    onCursorRefresh,
                 },
                 {
                     now: Date.now(),

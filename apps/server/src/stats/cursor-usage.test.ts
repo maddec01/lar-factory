@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+    mkdirSync,
+    mkdtempSync,
+    readdirSync,
+    readFileSync,
+    rmSync,
+    statSync,
+    symlinkSync,
+    writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'vite-plus/test';
@@ -698,13 +707,52 @@ test('createCursorUsageStore timestamps failure cooldown on completion so a 60s 
     clock += CURSOR_ACCOUNT_TTL_MS;
     await store.readAccounts(['slow-key'], { nowMs: clock, retentionStartMs: start - 60_000 });
     assert.equal(calls, 2, 'retry allowed once full cooldown elapses after completion');
+
+    // Background-mode failure also enforces cooldown deterministically once the failing fetch settles.
+    let bgCalls = 0;
+    let resolveBgAttemptFinished!: () => void;
+    const bgAttemptFinished = new Promise<void>((resolve) => {
+        resolveBgAttemptFinished = resolve;
+    });
+    const bgStore = createCursorUsageStore({
+        now: () => clock,
+        reader: {
+            async readAccountUsage() {
+                bgCalls++;
+                clock += CURSOR_ACCOUNT_TTL_MS;
+                queueMicrotask(resolveBgAttemptFinished);
+
+                return { accountKey: null, records: [], missing: false, error: 'timed out' };
+            },
+        },
+    });
+
+    await bgStore.readAccounts(['slow-bg-key'], {
+        nowMs: clock,
+        retentionStartMs: start - 60_000,
+        background: true,
+    });
+    await bgAttemptFinished;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    await bgStore.readAccounts(['slow-bg-key'], {
+        nowMs: clock + CURSOR_ACCOUNT_TTL_MS - 1,
+        retentionStartMs: start - 60_000,
+        background: true,
+    });
+    assert.equal(bgCalls, 1, 'background cooldown blocks retry until full cooldown elapses after completion');
 });
 
-test('createCursorUsageStore protects T3 stateDir through symlink aliases, evicts unrelated sessions and stale accounts, and memoizes transcripts', async (t) => {
-    const stateDir = makeTempDir(t, 'lar-symlink-state-');
+test('createCursorUsageStore protects T3 stateDir through symlink and case aliases and evicts unrelated sessions and stale accounts', async (t) => {
+    const stateParent = makeTempDir(t, 'lar-symlink-state-');
+    const stateDir = join(stateParent, 'StateDir');
+    const caseAliasCacheDir = join(stateParent, 'statedir');
     const linkParent = makeTempDir(t, 'lar-symlink-link-');
     const symlinkCacheDir = join(linkParent, 'alias-to-t3');
     const localCacheDir = makeTempDir(t, 'lar-evict-cache-');
+
+    mkdirSync(stateDir);
+
     const now = Date.parse('2026-10-20T12:00:00Z');
     const retentionStartMs = now - 2 * REFETCH_OVERLAP_MS;
     const activeKey = 'active-cursor-key';
@@ -765,27 +813,29 @@ test('createCursorUsageStore protects T3 stateDir through symlink aliases, evict
     assert.equal(readFileSync(t3CachePath, 'utf8'), t3Initial, 'T3 cache untouched through symlink cacheDir');
     assert.deepEqual(readdirSync(stateDir), [CURSOR_ACCOUNT_CACHE_FILE_NAME]);
 
-    // Repeated read within 60s TTL reuses memoized SessionTranscripts reference without fetching.
-    const firstFresh = await store.readAccounts([activeKey], {
-        nowMs: now + 5_000,
-        retentionStartMs,
-        stateDir,
-        cacheDir: symlinkCacheDir,
-        sessionIds: new Set(['conv-board']),
-    });
-    const secondFresh = await store.readAccounts([activeKey], {
-        nowMs: now + 10_000,
-        retentionStartMs,
-        stateDir,
-        cacheDir: symlinkCacheDir,
-        sessionIds: new Set(['conv-board']),
-    });
+    // Case-alias to stateDir on case-insensitive volumes must also never overwrite T3's cache.
+    const sameInodeAsStateDir = (() => {
+        try {
+            const a = statSync(stateDir, { bigint: true });
+            const b = statSync(caseAliasCacheDir, { bigint: true });
 
-    assert.equal(
-        firstFresh.get(activeKey)?.transcripts,
-        secondFresh.get(activeKey)?.transcripts,
-        'memoized SessionTranscripts reused within TTL',
-    );
+            return a.dev === b.dev && a.ino === b.ino;
+        } catch {
+            return false;
+        }
+    })();
+
+    if (sameInodeAsStateDir) {
+        await store.readAccounts([activeKey], {
+            nowMs: now + CURSOR_ACCOUNT_TTL_MS + 1_000,
+            retentionStartMs,
+            stateDir,
+            cacheDir: caseAliasCacheDir,
+            sessionIds: new Set(['conv-board']),
+        });
+        assert.equal(readFileSync(t3CachePath, 'utf8'), t3Initial, 'T3 cache untouched through case-alias cacheDir');
+        assert.deepEqual(readdirSync(stateDir), [CURSOR_ACCOUNT_CACHE_FILE_NAME]);
+    }
 
     // Seed local cache with a stale credential and an unrelated conversation; persistence evicts both.
     const localCachePath = join(localCacheDir, CURSOR_ACCOUNT_CACHE_FILE_NAME);
@@ -921,4 +971,290 @@ test('createCursorUsageStore background mode serves cached records immediately, 
     assert.deepEqual(afterRefresh.get('bg-key')?.transcripts.records('conv-bg', { parsed: 0, records: new Map() }), [
         [freshRecord],
     ]);
+});
+
+test('createCursorUsageStore backfills retention window when a newly visible conversation was previously pruned', async () => {
+    const now = Date.parse('2026-10-20T12:00:00Z');
+    const hour = 60 * 60 * 1000;
+    const retentionStartMs = now - 4 * hour;
+    const oldConvRecord = cursorRecord({
+        timestampMs: now - 3 * hour,
+        sessionId: 'conv-old',
+        dedupeKey: 'cursor-account:acct-backfill:old:0',
+    });
+    const newConvRecord = cursorRecord({
+        timestampMs: now - 2 * hour,
+        sessionId: 'conv-new',
+        dedupeKey: 'cursor-account:acct-backfill:new:0',
+    });
+    const fetchRanges: { sinceMs: number; untilMs: number }[] = [];
+    const store = createCursorUsageStore({
+        now: () => now,
+        reader: {
+            async readAccountUsage(_apiKey, sinceMs, untilMs) {
+                fetchRanges.push({ sinceMs, untilMs });
+
+                return {
+                    accountKey: 'acct-backfill',
+                    records: [oldConvRecord, newConvRecord].filter(
+                        (record) => record.timestampMs >= sinceMs && record.timestampMs <= untilMs,
+                    ),
+                    missing: false,
+                    error: null,
+                };
+            },
+        },
+    });
+
+    // Initial read only tracks conv-old, so conv-new's 2-hour-old usage is pruned from cache.
+    const first = await store.readAccounts(['backfill-key'], {
+        nowMs: now,
+        retentionStartMs,
+        sessionIds: new Set(['conv-old']),
+    });
+
+    assert.equal(fetchRanges.length, 1);
+    assert.deepEqual(first.get('backfill-key')?.transcripts.records('conv-old', { parsed: 0, records: new Map() }), [
+        [oldConvRecord],
+    ]);
+    assert.deepEqual(first.get('backfill-key')?.transcripts.records('conv-new', { parsed: 0, records: new Map() }), []);
+
+    // When conv-new appears on the board, even within TTL, the store backfills the full retention window.
+    const second = await store.readAccounts(['backfill-key'], {
+        nowMs: now + 10_000,
+        retentionStartMs,
+        sessionIds: new Set(['conv-old', 'conv-new']),
+    });
+
+    assert.equal(fetchRanges.length, 2);
+    assert.equal(fetchRanges[1]?.sinceMs, retentionStartMs, 'backfill fetches from retentionStartMs, not 1h overlap');
+    assert.deepEqual(second.get('backfill-key')?.transcripts.records('conv-old', { parsed: 0, records: new Map() }), [
+        [oldConvRecord],
+    ]);
+    assert.deepEqual(second.get('backfill-key')?.transcripts.records('conv-new', { parsed: 0, records: new Map() }), [
+        [newConvRecord],
+    ]);
+
+    // Subsequent read with the same covered sessions hits the fresh cache without refetching.
+    await store.readAccounts(['backfill-key'], {
+        nowMs: now + 15_000,
+        retentionStartMs,
+        sessionIds: new Set(['conv-old', 'conv-new']),
+    });
+    assert.equal(fetchRanges.length, 2, 'covered sessions stay cached within TTL');
+});
+
+test('createCursorUsageStore evicts empty scopes, preserves newer accounts across out-of-order completion, and drops sign-out commits', async (t) => {
+    const cacheDir = makeTempDir(t, 'cursor-scope-eviction-');
+    const cachePath = join(cacheDir, CURSOR_ACCOUNT_CACHE_FILE_NAME);
+    const now = Date.parse('2026-10-20T12:00:00Z');
+    const retentionStartMs = now - 60_000;
+    const recordA = cursorRecord({
+        timestampMs: now - 10_000,
+        sessionId: 'conv-a',
+        dedupeKey: 'cursor-account:acct-a:1:0',
+    });
+    const recordB = cursorRecord({
+        timestampMs: now - 5_000,
+        sessionId: 'conv-b',
+        dedupeKey: 'cursor-account:acct-b:1:0',
+    });
+
+    // 1. Out-of-order completion: slow key-a finishes after fast key-b and must not evict key-b.
+    let releaseA!: () => void;
+    const gateA = new Promise<void>((resolve) => {
+        releaseA = resolve;
+    });
+    let bRefreshDone!: () => void;
+    const bRefreshed = new Promise<void>((resolve) => {
+        bRefreshDone = resolve;
+    });
+    let aFinished = false;
+    let aRefreshDone!: () => void;
+    const aRefreshed = new Promise<void>((resolve) => {
+        aRefreshDone = resolve;
+    });
+
+    const store = createCursorUsageStore({
+        now: () => now,
+        reader: {
+            async readAccountUsage(apiKey) {
+                if (apiKey === 'key-a') {
+                    await gateA;
+                    aFinished = true;
+
+                    return { accountKey: 'acct-a', records: [recordA], missing: false, error: null };
+                }
+
+                return { accountKey: 'acct-b', records: [recordB], missing: false, error: null };
+            },
+        },
+    });
+
+    await store.readAccounts(['key-a'], {
+        nowMs: now,
+        retentionStartMs,
+        cacheDir,
+        sessionIds: new Set(['conv-a']),
+        background: true,
+        onRefresh: () => {
+            if (aFinished) aRefreshDone();
+        },
+    });
+
+    // While key-a is in flight, key-b is added and completes in the background first.
+    await store.readAccounts(['key-a', 'key-b'], {
+        nowMs: now + 1_000,
+        retentionStartMs,
+        cacheDir,
+        sessionIds: new Set(['conv-a', 'conv-b']),
+        background: true,
+        onRefresh: () => bRefreshDone(),
+    });
+    await bRefreshed;
+
+    // Release slow key-a and wait for its background refresh and persistence to finish.
+    releaseA();
+    await aRefreshed;
+
+    const persistedBoth = decodeCursorAccountCaches(JSON.parse(readFileSync(cachePath, 'utf8')));
+
+    assert.equal(persistedBoth.has(cursorCredentialKey('key-a')), true, 'key-a persisted');
+    assert.equal(persistedBoth.has(cursorCredentialKey('key-b')), true, 'newer key-b preserved across slow key-a');
+
+    // 2. Removing all credentials (empty scope) evicts persisted entries from local cache.
+    await store.readAccounts([], {
+        nowMs: now + 2_000,
+        retentionStartMs,
+        cacheDir,
+        sessionIds: new Set(),
+    });
+
+    const persistedEmpty = decodeCursorAccountCaches(JSON.parse(readFileSync(cachePath, 'utf8')));
+
+    assert.equal(persistedEmpty.size, 0, 'empty credential scope clears persisted local cache');
+
+    // 3. Sign-out during a pending background refresh drops the stale commit and does not repersist.
+    let releaseSignOut!: () => void;
+    const gateSignOut = new Promise<void>((resolve) => {
+        releaseSignOut = resolve;
+    });
+    let signOutRefreshCalls = 0;
+    const signOutStore = createCursorUsageStore({
+        now: () => now,
+        reader: {
+            async readAccountUsage() {
+                await gateSignOut;
+
+                return { accountKey: 'acct-a', records: [recordA], missing: false, error: null };
+            },
+        },
+    });
+
+    await signOutStore.readAccounts(['key-a'], {
+        nowMs: now,
+        retentionStartMs,
+        cacheDir,
+        sessionIds: new Set(['conv-a']),
+        background: true,
+        onRefresh: () => {
+            signOutRefreshCalls++;
+        },
+    });
+
+    // Sign out while key-a refresh is still in flight.
+    await signOutStore.readAccounts([], {
+        nowMs: now + 1_000,
+        retentionStartMs,
+        cacheDir,
+        sessionIds: new Set(),
+    });
+
+    releaseSignOut();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    const persistedAfterSignOut = decodeCursorAccountCaches(JSON.parse(readFileSync(cachePath, 'utf8')));
+
+    assert.equal(persistedAfterSignOut.size, 0, 'signed-out credential is not repersisted');
+    assert.equal(signOutRefreshCalls, 0, 'dropped sign-out commit does not notify onRefresh');
+});
+
+test('createCursorUsageStore enforces shared per-refresh byte budget across paginated pages and preserves cached records', async () => {
+    const now = Date.parse('2026-10-20T12:00:00Z');
+    const token = fakeJwt({ sub: 'budget-sub', exp: Math.floor((now + 600_000) / 1000) });
+    const apiKey = 'budget-key';
+    let serveMultiPage = false;
+
+    const store = createCursorUsageStore({
+        now: () => now,
+        pageSize: 1,
+        maxResponseBytes: 4_096,
+        maxRefreshBytes: 1_200,
+        fetch: async (input, init) => {
+            const url = requestUrl(input);
+
+            if (url.endsWith('/auth/exchange_user_api_key')) return jsonResponse({ accessToken: token });
+
+            if (url.endsWith('/GetTeams')) return jsonResponse({ teams: [] });
+
+            if (url.endsWith('/GetMe')) return jsonResponse({ userId: 7 });
+
+            const body = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as { page?: number };
+            const page = body.page ?? 1;
+
+            if (!serveMultiPage) {
+                return jsonResponse({
+                    totalUsageEventsCount: 1,
+                    usageEventsDisplay:
+                        page === 1
+                            ? [
+                                  {
+                                      timestamp: String(now - 5_000),
+                                      model: 'gpt-5',
+                                      conversationId: 'conv-budget',
+                                      tokenUsage: { inputTokens: 42, outputTokens: 8, totalCents: 1 },
+                                  },
+                              ]
+                            : [],
+                });
+            }
+
+            // Each page is ~350 bytes (well under maxResponseBytes=4096), but 4 pages exceed maxRefreshBytes=1200.
+            return jsonResponse({
+                totalUsageEventsCount: 4,
+                usageEventsDisplay: [
+                    {
+                        timestamp: String(now - page * 1_000),
+                        model: `gpt-5-padding-${'x'.repeat(200)}`,
+                        conversationId: 'conv-budget',
+                        tokenUsage: { inputTokens: 100, outputTokens: 20, totalCents: 2 },
+                    },
+                ],
+            });
+        },
+    });
+
+    // Seed a valid cached record first.
+    const initial = await store.readAccounts([apiKey], {
+        nowMs: now,
+        retentionStartMs: now - 60_000,
+    });
+    const initialRecords = initial.get(apiKey)?.transcripts.records('conv-budget', { parsed: 0, records: new Map() });
+
+    assert.equal(initialRecords?.[0]?.length, 1);
+    assert.equal(initialRecords?.[0]?.[0]?.totals.uncachedInputTokens, 42);
+
+    // After TTL expires, multi-page refresh exceeds shared maxRefreshBytes -> aborts and preserves cached record.
+    serveMultiPage = true;
+
+    const afterBudgetExceeded = await store.readAccounts([apiKey], {
+        nowMs: now + CURSOR_ACCOUNT_TTL_MS + 1_000,
+        retentionStartMs: now - 60_000,
+    });
+    const preserved = afterBudgetExceeded
+        .get(apiKey)
+        ?.transcripts.records('conv-budget', { parsed: 0, records: new Map() });
+
+    assert.equal(preserved?.[0]?.length, 1, 'previously cached record preserved when shared refresh budget exceeded');
+    assert.equal(preserved?.[0]?.[0]?.totals.uncachedInputTokens, 42);
 });

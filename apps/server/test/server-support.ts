@@ -517,6 +517,30 @@ export async function startBoard(
 
     if (!response.ok) throw new Error(`Board answered ${response.status}: ${logs}`);
 
+    const untilLoggedCall = (file: string, check: (args: string[]) => boolean, count = 1) =>
+        new Promise<string[]>((resolve, reject) => {
+            const ready = () => {
+                void readCalls(file)
+                    .then((calls) => {
+                        const found = calls.filter(check);
+
+                        if (found.length >= count) {
+                            watcher.close();
+                            resolve(found[count - 1]!);
+                        }
+                    })
+                    .catch(failed);
+            };
+            const watcher = watch(file, ready);
+            const failed = (error: Error) => {
+                watcher.close();
+                reject(error);
+            };
+
+            watcher.on('error', failed);
+            ready();
+        });
+
     return {
         url,
         /** The work ID of the fake issue `number` in `repo`, as startBoard recorded it. */
@@ -531,52 +555,10 @@ export async function startBoard(
         httpCalls: () => readCalls(stateFile + '.http'),
         /** Waits for the requested count of matching offline GitHub HTTP calls within the test deadline. */
         untilHttpCalled: (check: (entry: string[]) => boolean, count = 1) =>
-            new Promise<string[]>((resolve, reject) => {
-                const ready = () => {
-                    void readCalls(stateFile + '.http')
-                        .then((calls) => {
-                            const found = calls.filter(check);
-
-                            if (found.length >= count) {
-                                watcher.close();
-                                resolve(found[count - 1]!);
-                            }
-                        })
-                        .catch(failed);
-                };
-                const watcher = watch(stateFile + '.http', ready);
-                const failed = (error: Error) => {
-                    watcher.close();
-                    reject(error);
-                };
-
-                watcher.on('error', failed);
-                ready();
-            }),
+            untilLoggedCall(stateFile + '.http', check, count),
         /** Waits for the requested count of matching gh calls, including those already recorded, within the test deadline. */
         untilCalled: (check: (args: string[]) => boolean, count = 1) =>
-            new Promise<string[]>((resolve, reject) => {
-                const ready = () => {
-                    void readCalls(stateFile + '.calls')
-                        .then((calls) => {
-                            const found = calls.filter(check);
-
-                            if (found.length >= count) {
-                                watcher.close();
-                                resolve(found[count - 1]!);
-                            }
-                        })
-                        .catch(failed);
-                };
-                const watcher = watch(stateFile + '.calls', ready);
-                const failed = (error: Error) => {
-                    watcher.close();
-                    reject(error);
-                };
-
-                watcher.on('error', failed);
-                ready();
-            }),
+            untilLoggedCall(stateFile + '.calls', check, count),
         t3Calls: () => readCalls(stateFile + '.t3calls'),
         logs: () => logs,
         /** Waits for a server log message, including one already printed, within the caller's test deadline. */

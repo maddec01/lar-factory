@@ -198,4 +198,67 @@ process.exit(1);
 
     await expect(redirected.getIfChanged('repos/a/b/issues')).rejects.toThrow(/blocked off-origin redirect/);
     expect(redirectFetchCalls).toBe(1);
+
+    // Same-origin redirect loops stop at the cap (3 redirects = 4 requests total).
+    let loopCalls = 0;
+    const looped = createGitHubHttpClient({
+        env: { GH_TOKEN: 'valid-token' },
+        fetch: async () => {
+            loopCalls++;
+
+            return new Response(null, { status: 301, headers: { location: '/repos/a/b/issues' } });
+        },
+    });
+
+    await expect(looped.getIfChanged('repos/a/b/issues')).rejects.toThrow(/too many redirects/);
+    expect(loopCalls).toBe(4);
+
+    // Whitespace-only GH_TOKEN falls through to GITHUB_TOKEN without invoking gh.
+    let ghFallbackCalls = 0;
+    const whitespaceEnv = createGitHubHttpClient({
+        env: { GH_TOKEN: '   ', GITHUB_TOKEN: 'fallback-github-token' },
+        readGhToken: async () => {
+            ghFallbackCalls++;
+
+            return 'unused';
+        },
+        fetch: async (_input, init) => {
+            expect(((init?.headers ?? {}) as Record<string, string>).Authorization).toBe(
+                'Bearer fallback-github-token',
+            );
+
+            return new Response('[]', { status: 200 });
+        },
+    });
+
+    expect(await whitespaceEnv.getIfChanged('repos/a/b/issues')).toEqual({ etag: undefined, body: [] });
+    expect(ghFallbackCalls).toBe(0);
+
+    // An in-flight token lookup invalidated by clearCache() must not repopulate the cache.
+    let resolveFirst!: (token: string) => void;
+    let lookupCount = 0;
+    const seenTokens: string[] = [];
+    const racing = createGitHubHttpClient({
+        env: {},
+        readGhToken: () => {
+            lookupCount++;
+
+            if (lookupCount === 1) return new Promise<string>((resolve) => (resolveFirst = resolve));
+
+            return Promise.resolve('bob-token');
+        },
+        fetch: async (_input, init) => {
+            seenTokens.push(((init?.headers ?? {}) as Record<string, string>).Authorization!);
+
+            return new Response('[]', { status: 200 });
+        },
+    });
+    const firstRead = racing.getIfChanged('repos/a/b/issues');
+
+    racing.clearCache();
+    resolveFirst('alice-token');
+    await firstRead;
+    await racing.getIfChanged('repos/a/b/issues');
+    expect(lookupCount).toBe(2);
+    expect(seenTokens).toEqual(['Bearer alice-token', 'Bearer bob-token']);
 });

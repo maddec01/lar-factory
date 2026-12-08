@@ -27,6 +27,14 @@ interface FakeGhState {
     items?: { content?: FakeIssue }[];
     repoIssues?: Record<string, FakeIssue[]>;
     repoLabels?: Record<string, string[]>;
+    repoAssignees?: Record<string, string[]>;
+    repoMilestones?: Record<string, { number: number; title: string }[]>;
+    vocabulary?: {
+        labels?: string[];
+        types?: string[];
+        ownerType?: string;
+        readFails?: boolean;
+    };
     unindexed?: string[];
     builds?: unknown[];
     blocked?: unknown[];
@@ -258,6 +266,30 @@ globalThis.fetch = async (input, init) => {
             return jsonResponse({ message: 'Not Found' }, 404);
 
         return jsonResponse({ name: label });
+    }
+
+    const repoMatch = /^\/repos\/([^/]+\/[^/]+)(?:\/(labels|issue-types|assignees|milestones))?$/.exec(pathname);
+
+    if (repoMatch) {
+        if (options.vocabulary?.readFails) return jsonResponse({ message: 'Metadata read refused' }, 403);
+
+        const [, repo, resource] = repoMatch;
+
+        if (!resource) return jsonResponse({ owner: { type: options.vocabulary?.ownerType ?? 'Organization' } });
+
+        if (resource === 'labels') {
+            const labels = options.vocabulary?.labels ?? options.repoLabels?.[repo!] ?? [];
+
+            return jsonResponse(labels.map((name) => ({ name })));
+        }
+
+        if (resource === 'issue-types')
+            return jsonResponse((options.vocabulary?.types ?? []).map((name) => ({ name })));
+
+        if (resource === 'assignees')
+            return jsonResponse((options.repoAssignees?.[repo!] ?? []).map((login) => ({ login })));
+
+        return jsonResponse(options.repoMilestones?.[repo!] ?? []);
     }
 
     if (!options.changes) return new Response(null, { status: 304 });

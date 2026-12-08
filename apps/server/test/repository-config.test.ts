@@ -46,3 +46,47 @@ test('local changes show immediately without setup acceptance or a repository PR
     assert.ok(!(await board.board()).items[0]?.paused);
     assert.equal(await configReads(board), 0);
 });
+
+test('vocabulary discovery and repository label listing read GitHub metadata over HTTP without gh api GET', async (t) => {
+    const board = await startBoard(
+        t,
+        {
+            repositories: [FACTORY],
+            items: [boardIssue(1, 'Queued', FACTORY)],
+            vocabulary: { labels: ['backend', 'frontend'], types: ['Bug', 'Feature'] },
+        },
+        false,
+        true,
+    );
+
+    await until(board, (d) => d.items.length === 1);
+
+    const vocab = await board.post({ repo: FACTORY }, board.url, '/api/onboarding/vocabulary');
+    const { discovery } = (await vocab.json()) as {
+        discovery: {
+            provider: string;
+            types: { state: string; choices?: string[] };
+            labels: { state: string; choices?: string[] };
+        };
+    };
+
+    assert.equal(vocab.status, 200);
+    assert.deepEqual(discovery, {
+        provider: 'github',
+        types: { state: 'available', choices: ['Bug', 'Feature'] },
+        labels: { state: 'available', choices: ['backend', 'frontend'] },
+    });
+
+    const listed = await board.post({ repo: FACTORY, change: 'list' }, board.url, '/api/repositories/labels');
+    const { labels } = (await listed.json()) as { labels: { name: string }[] };
+
+    assert.equal(listed.status, 200);
+    assert.deepEqual(
+        labels.map((label) => label.name),
+        ['backend', 'frontend'],
+    );
+    assert.deepEqual(
+        (await board.calls()).filter((args) => args[0] === 'api' && args.includes('GET')),
+        [],
+    );
+});

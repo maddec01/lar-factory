@@ -122,6 +122,7 @@ export function useBriefReview(
 
         if (!target || !key || !members) {
             setReinspecting(null);
+            setSpent(null);
 
             return setLoaded(null);
         }
@@ -136,6 +137,9 @@ export function useBriefReview(
         receive(result);
         setLoading(false);
         setReinspecting(null);
+
+        if (result.approval) setSpent(null);
+
         setLoadError(result.error);
         setLoaded(result.approval ? { key, members, approval: result.approval } : null);
     }
@@ -173,7 +177,7 @@ export function useBriefReview(
 
     const approval = loaded && loaded.members === members ? loaded.approval : undefined;
     const busy = sending ?? reinspecting;
-    const held = Boolean(busy || (approval && approval.requestId === spent));
+    const held = Boolean(busy || spent !== null);
     const ready = !!approval && loaded?.key === key && !loading && !held;
     const text = note.trim();
     const over = text.length - MAX_NOTE;

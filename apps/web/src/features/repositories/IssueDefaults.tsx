@@ -2,17 +2,10 @@ import { effectiveIssueSettings } from '@lar-factory/shared';
 import { InsetPanel } from '@lar-works/design-system';
 
 import { AccessReason } from './AccessList';
+import { issueSettingLabels, type IssueSetting } from './ProjectSettings';
 import { accessExplanation } from './RepositoryAccess';
 import { FieldRow } from '@/shared/settings/FieldRow';
 import { Switch } from '@/shared/settings/SettingControls';
-
-const LABELS = {
-    createIssuesFromAddItem: 'Create issues from Add item',
-    createIssuesFromRetro: 'Create issues from retro captures',
-    writeRefinedSpec: 'Write the refined spec to the issue',
-} as const;
-
-export type IssueSetting = keyof typeof LABELS;
 
 /** Both setup screens show effective values while keeping saved preferences intact. */
 export function IssueDefaults({
@@ -31,17 +24,18 @@ export function IssueDefaults({
     onChange: (key: IssueSetting, value: boolean) => void;
 }) {
     const effective = effectiveIssueSettings(setup);
+    const labels = issueSettingLabels(setup.repo);
 
     return (
         <InsetPanel presentation="settings">
-            {(Object.keys(LABELS) as IssueSetting[]).map((key) => {
+            {(Object.keys(labels) as IssueSetting[]).map((key) => {
                 const reason = key === 'writeRefinedSpec' ? effective.specReason : effective.createReason;
 
                 return (
                     <FieldRow
                         key={key}
                         id={key}
-                        label={LABELS[key]}
+                        label={labels[key]}
                         error={errors[key]}
                         description={
                             reason && (
@@ -55,7 +49,7 @@ export function IssueDefaults({
                         }
                     >
                         <Switch
-                            label={LABELS[key]}
+                            label={labels[key]}
                             description={reason ? accessExplanation(setup.repo, reason) : undefined}
                             on={effective[key]}
                             disabled={disabled || reason !== null}

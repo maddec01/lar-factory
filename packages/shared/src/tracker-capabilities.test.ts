@@ -27,14 +27,16 @@ test('a typed name in Add item can’t carry a managed tag past its separator on
 
 test("each tracker's entry names it, its tickets and their closing, and links a ticket's page", () => {
     const shown = (repo: string) => {
-        const { name, aTicket, place, ticketUrl } = trackerCapabilities(repo);
+        const { name, ticket, tickets, aTicket, place, ticketUrl } = trackerCapabilities(repo);
         const prompt = closeTicketPrompt({ number: 12, title: 'Fix export', repo } as Item);
 
-        return [name, aTicket, place, prompt.confirm, prompt.done, ticketUrl(repo, 8)];
+        return [name, ticket, tickets, aTicket, place, prompt.confirm, prompt.done, ticketUrl(repo, 8)];
     };
 
     assert.deepEqual(shown(GITHUB), [
         'GitHub',
+        'issue',
+        'issues',
         'an issue',
         'on GitHub',
         'Close issue',
@@ -43,6 +45,8 @@ test("each tracker's entry names it, its tickets and their closing, and links a 
     ]);
     assert.deepEqual(shown(AZURE), [
         'Azure DevOps',
+        'work item',
+        'work items',
         'a work item',
         'in Azure DevOps',
         'Move to Removed',

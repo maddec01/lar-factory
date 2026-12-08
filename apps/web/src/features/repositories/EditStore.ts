@@ -9,7 +9,7 @@ import {
 // Local repository settings, edited from Settings.
 import { create } from 'zustand';
 
-import type { IssueSetting } from './IssueDefaults';
+import type { IssueSetting } from './ProjectSettings';
 import { postAction, receive } from '@/services/board/board.service';
 
 /** Settings a switch or a pick applies at once, by their values. */

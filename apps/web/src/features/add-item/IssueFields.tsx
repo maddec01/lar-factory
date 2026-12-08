@@ -18,6 +18,8 @@ import { readTicketOptions } from '@/services/tickets/tickets.service';
 import { sampleCapability } from '@/shared/capabilities/sampleCapability';
 import { CreateIssueChoice, DraftTicketPart, LoadFailed, PanelField, RetryAction } from '@/ui/board';
 
+const sentenceCase = (word: string) => `${word.charAt(0).toUpperCase()}${word.slice(1)}`;
+
 /** An optional ticket field, for a form to read; a value no longer among its choices starts at None. */
 function OptionField({
     name,
@@ -49,6 +51,7 @@ function OptionField({
 }
 
 export function TicketOptionFields({ repo, kind, kept }: { repo: RepoConfig; kind: string; kept?: TicketOptions }) {
+    const tracker = trackerCapabilities(repo.repo);
     const [read, setRead] = useState<TicketCreationOptions | null>(null);
     const [error, setError] = useState('');
     const [attempt, setAttempt] = useState(0);
@@ -61,7 +64,7 @@ export function TicketOptionFields({ repo, kind, kept }: { repo: RepoConfig; kin
                 if (current) setRead(options);
             })
             .catch(() => {
-                if (current) setError('Couldn’t load issue options.');
+                if (current) setError(`Couldn’t load ${trackerCapabilities(repo.repo).ticket} options.`);
             });
 
         return () => {
@@ -72,7 +75,7 @@ export function TicketOptionFields({ repo, kind, kept }: { repo: RepoConfig; kin
     if (error)
         return (
             <LoadFailed
-                what="issue options"
+                what={`${tracker.ticket} options`}
                 reason="You can still submit the title and description."
                 onRetry={() => {
                     setError('');
@@ -82,7 +85,13 @@ export function TicketOptionFields({ repo, kind, kept }: { repo: RepoConfig; kin
             />
         );
 
-    if (!read) return <Loading presentation="status" label="Loading issue options… You can submit while they load." />;
+    if (!read)
+        return (
+            <Loading
+                presentation="status"
+                label={`Loading ${tracker.ticket} options… You can submit while they load.`}
+            />
+        );
 
     const setup = repo.setup;
     const access = setup?.access ?? {};
@@ -99,7 +108,7 @@ export function TicketOptionFields({ repo, kind, kept }: { repo: RepoConfig; kin
         <Stack space="section">
             {read.problems.length > 0 && (
                 <Text variant="caption" tone="muted" role="status">
-                    Some issue options couldn’t be read. You can still submit the title and description.
+                    Some {tracker.ticket} options couldn’t be read. You can still submit the title and description.
                 </Text>
             )}
             {labelsShown && <DraftLabels repo={repo} kind={kind} read={read} kept={kept} />}
@@ -107,7 +116,7 @@ export function TicketOptionFields({ repo, kind, kept }: { repo: RepoConfig; kin
                 <OptionField
                     key={kind}
                     name="type"
-                    label={read.provider === 'azure' ? 'Work item type' : 'Issue type'}
+                    label={`${sentenceCase(tracker.ticket)} type`}
                     choices={names(read.types)}
                     value={type}
                 />
@@ -136,7 +145,9 @@ export function TicketOptionFields({ repo, kind, kept }: { repo: RepoConfig; kin
 /** Whether Add item creates a ticket in `repo` under this item's `choice`, null until changed, and why it can't. */
 function createIssueState(repo: RepoConfig, choice: boolean | null): { checked: boolean; reason: string | null } {
     const effective = repo.setup ? effectiveIssueSettings(repo.setup) : null;
-    const reason = effective?.createReason ?? (effective ? null : 'Issue access isn’t checked yet.');
+    const reason =
+        effective?.createReason ??
+        (effective ? null : `${sentenceCase(trackerCapabilities(repo.repo).ticket)} access isn’t checked yet.`);
 
     return { checked: !reason && (choice ?? effective?.createIssuesFromAddItem ?? false), reason };
 }
@@ -221,6 +232,7 @@ export function IssueFields({
     const sampleReason = useBoardStore((state) => sampleCapability(state.data, 'createIssue'));
     const creation = createIssueState(repo, choice);
     const reason = sampleReason ?? creation.reason;
+    const tracker = trackerCapabilities(repo.repo);
     const checked = !reason && creation.checked;
 
     return (
@@ -232,7 +244,7 @@ export function IssueFields({
                     Local items have a kind.
                     {reason
                         ? ''
-                        : ` Tick Create issue to add ${trackerCapabilities(repo.repo).heading.toLowerCase()}.`}{' '}
+                        : ` Tick Create ${tracker.name} ${tracker.ticket} to add ${tracker.heading.toLowerCase()}.`}{' '}
                     Saved only on this machine.
                 </Text>
             )}

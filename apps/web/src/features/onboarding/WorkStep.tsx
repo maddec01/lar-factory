@@ -1,6 +1,6 @@
 // Onboarding's work step: where the project's work comes from and how it is set up.
 
-import { writeAccessProblem, type SetupDetection } from '@lar-factory/shared';
+import { onAzure, trackerCapabilities, writeAccessProblem, type SetupDetection } from '@lar-factory/shared';
 import { Checkbox, Disclosure, Inline, Input, InsetPanel, OptionSelect, Text } from '@lar-works/design-system';
 
 import { KindMapping } from './KindMapping';
@@ -27,6 +27,7 @@ export function WorkStep({ run, detection }: { run: Run; detection: SetupDetecti
     const connections = connectionOptions(run.repo!, repos);
     const selected = connectionsOf(run.repo!, answers.role, run.choices, repos);
     const skills = skillOptions(detection);
+    const tracker = trackerCapabilities(detection.repo);
     const issueSetup = { ...detection, ...answers };
     const docsProblem =
         writeAccessProblem(detection.repo, 'push-branch', detection.access, {
@@ -50,11 +51,7 @@ export function WorkStep({ run, detection }: { run: Run; detection: SetupDetecti
                             : undefined
                     }
                 >
-                    {detection.provider === 'GitHub' ? (
-                        <Text as="span" variant="caption">
-                            GitHub issues
-                        </Text>
-                    ) : (
+                    {onAzure(detection.repo) ? (
                         <OptionSelect
                             presentation="setting"
                             label="Team"
@@ -63,6 +60,10 @@ export function WorkStep({ run, detection }: { run: Run; detection: SetupDetecti
                             onChange={(team) => choose({ itemSource: { kind: 'azure-board', team } })}
                             options={sources.map((source) => ({ value: source.id, label: source.title }))}
                         />
+                    ) : (
+                        <Text as="span" variant="caption">
+                            {`${tracker.name} ${tracker.tickets}`}
+                        </Text>
                     )}
                 </FieldRow>
                 <FieldRow

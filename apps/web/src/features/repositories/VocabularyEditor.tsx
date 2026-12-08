@@ -141,7 +141,7 @@ export function VocabularyFields({
             )}
             {!types.length && !typesProblem && (
                 <Text variant="caption" tone="muted">
-                    This Project has no {discovery.provider === 'azure' ? 'work item' : 'issue'} types.
+                    This Project has no {trackerCapabilities(setup.repo).ticket} types.
                 </Text>
             )}
             {value.type && (typesProblem || !types.includes(value.type)) && (

@@ -1,6 +1,6 @@
 // Onboarding screens built from the board's existing controls.
 
-import { shownRepo } from '@lar-factory/shared';
+import { shownRepo, trackerCapabilities } from '@lar-factory/shared';
 import { Alert, Stack } from '@lar-works/design-system';
 
 import { AccessStep } from './AccessStep';
@@ -16,7 +16,7 @@ export function StepBody({ run }: { run: Run }) {
     if (finish.state === 'done')
         return (
             <Alert data-done tone="success" title={`${shownRepo(run.repo!)} is ready`}>
-                Open its list to queue an issue for shaping.
+                Open its list to queue {trackerCapabilities(run.repo!).aTicket} for shaping.
             </Alert>
         );
 

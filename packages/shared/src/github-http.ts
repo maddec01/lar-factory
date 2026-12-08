@@ -239,6 +239,9 @@ const readTextWithLimit = (
 const readTextUpTo = async (response: Response, maxBytes: number): Promise<string> =>
     (await readBoundedText(response, maxBytes, { mode: 'truncate' })).text;
 
+const httpError = (message: string, status: number): Error & { status: number } =>
+    Object.assign(new Error(message), { status });
+
 async function responseErrorDetail(response: Response): Promise<string> {
     const raw = (await readTextUpTo(response, MAX_ERROR_RESPONSE_BYTES)).trim();
     let bodyMessage = '';
@@ -470,7 +473,10 @@ export function createGitHubHttpClient(options: GitHubHttpClientOptions = {}): G
 
         const detail = await responseErrorDetail(response);
 
-        throw new Error(`GitHub API GET ${labelPath} failed: HTTP ${response.status}${detail ? `: ${detail}` : ''}`);
+        throw httpError(
+            `GitHub API GET ${labelPath} failed: HTTP ${response.status}${detail ? `: ${detail}` : ''}`,
+            response.status,
+        );
     };
 
     const requestGraphql = async (body: string, token: string): Promise<{ response: Response }> => {
@@ -557,7 +563,10 @@ export function createGitHubHttpClient(options: GitHubHttpClientOptions = {}): G
 
         const detail = await responseErrorDetail(response);
 
-        throw new Error(`GitHub API ${method} ${path} failed: HTTP ${response.status}${detail ? `: ${detail}` : ''}`);
+        throw httpError(
+            `GitHub API ${method} ${path} failed: HTTP ${response.status}${detail ? `: ${detail}` : ''}`,
+            response.status,
+        );
     };
 
     return {

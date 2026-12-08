@@ -1,12 +1,20 @@
 import { createGitHubHttpClient } from '@lar-factory/work-records/github-http';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, expect, test, vi } from 'vite-plus/test';
 
 import { prHost } from '../config/pr-host.ts';
-import { deleteRemoteBranch, editPrBody, readPrBody } from './github.ts';
+import { lookUpTools } from '../tools/tools.ts';
+import { deleteRemoteBranch, editPrBody, invalidateGitHubAuthCache, readPrBody } from './github.ts';
+
+const dirs: string[] = [];
 
 afterEach(() => {
+    invalidateGitHubAuthCache();
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
 test('the facade deletes the encoded exact branch ref via GitHubHttpClient', async () => {
@@ -99,35 +107,51 @@ test('editPrBody patches the PR body via GitHubHttpClient pinned to api.github.c
     ]);
 });
 
-test('deleteRemoteBranch rechecks the branch SHA before retrying DELETE after a 401 token refresh', async () => {
-    const tokens = ['stale-token', 'fresh-token'];
-    let tokenReads = 0;
+test('deleteRemoteBranch rechecks the branch SHA through boardGitHubHttpClient before retrying DELETE after a 401 token refresh', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gh-delete-retry-'));
+
+    dirs.push(dir);
+
+    const countFile = join(dir, 'count.txt');
+    const fakeGh = join(dir, 'gh.mjs');
+
+    writeFileSync(countFile, '0');
+    writeFileSync(
+        fakeGh,
+        `#!/usr/bin/env node
+import { readFileSync, writeFileSync } from 'node:fs';
+const n = Number(readFileSync(${JSON.stringify(countFile)}, 'utf8'));
+writeFileSync(${JSON.stringify(countFile)}, String(n + 1));
+process.stdout.write(n === 0 ? 'stale-token\\n' : 'fresh-token\\n');
+`,
+        { mode: 0o755 },
+    );
+    await lookUpTools({ ...process.env, GH_PATH: fakeGh }, false);
+    vi.stubEnv('GH_PATH', fakeGh);
+    vi.stubEnv('GH_TOKEN', '');
+    vi.stubEnv('GITHUB_TOKEN', '');
+    invalidateGitHubAuthCache();
+
     let headSha = 'abc123';
     const calls: { method?: string; auth?: string }[] = [];
-    const client = createGitHubHttpClient({
-        env: {},
-        readGhToken: async () => `${tokens[tokenReads++]!}\n`,
-        fetch: async (_input, init) => {
-            const auth = ((init?.headers ?? {}) as Record<string, string>).Authorization;
 
-            calls.push({ method: init?.method, auth });
+    vi.stubGlobal('fetch', async (_input: string | URL | Request, init?: RequestInit) => {
+        const auth = ((init?.headers ?? {}) as Record<string, string>).Authorization;
 
-            if (init?.method === 'DELETE' && auth === 'Bearer stale-token') {
-                headSha = 'moved-sha';
+        calls.push({ method: init?.method, auth });
 
-                return new Response(JSON.stringify({ message: 'Bad credentials' }), { status: 401 });
-            }
+        if (init?.method === 'DELETE' && auth === 'Bearer stale-token') {
+            headSha = 'moved-sha';
 
-            if (init?.method === 'GET')
-                return new Response(JSON.stringify({ object: { sha: headSha } }), { status: 200 });
+            return new Response(JSON.stringify({ message: 'Bad credentials' }), { status: 401 });
+        }
 
-            return new Response(null, { status: 204 });
-        },
+        if (init?.method === 'GET') return new Response(JSON.stringify({ object: { sha: headSha } }), { status: 200 });
+
+        return new Response(null, { status: 204 });
     });
 
-    await expect(deleteRemoteBranch('owner/repo', 'feat/a#b', 'abc123', undefined, client)).rejects.toThrow(
-        'branch changed',
-    );
+    await expect(deleteRemoteBranch('owner/repo', 'feat/a#b', 'abc123')).rejects.toThrow('branch changed');
     expect(calls).toEqual([
         { method: 'GET', auth: 'Bearer stale-token' },
         { method: 'DELETE', auth: 'Bearer stale-token' },

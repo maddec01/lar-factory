@@ -8,13 +8,14 @@ import { afterEach, test, vi } from 'vite-plus/test';
 
 import { createCooldown } from '../tools/cooldown.ts';
 import { lookUpTools, probeGh } from '../tools/tools.ts';
-import { getIfChanged, invalidateGitHubAuthCache, repositoryAccess, withCooldown } from './github.ts';
+import { getIfChanged, ghCooldown, invalidateGitHubAuthCache, repositoryAccess } from './github.ts';
 import { repoIssues } from './repo-issues.ts';
 
 const dirs: string[] = [];
 
 afterEach(() => {
     vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
     for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -39,32 +40,7 @@ test('conditional reads report HTTP 403 header rate limits and 429 to cooldown, 
     await assert.rejects(getIfChanged('repos/a/b/issues', undefined, client, cooldown), /gh is rate limited/);
     assert.equal(fetchCalls, 1);
 
-    // Comment-page 429 through the cooldown-wrapped client blocks subsequent polls.
-    const dir = mkdtempSync(join(tmpdir(), 'gh-comment-cooldown-'));
-
-    dirs.push(dir);
-
-    const fakeGh = join(dir, 'gh.mjs');
-
-    writeFileSync(
-        fakeGh,
-        `#!/usr/bin/env node
-process.stdout.write(JSON.stringify({number:1,title:'T',body:'',labels:[{name:'linked-work'}],comments:1,updated_at:'1'}));
-`,
-        { mode: 0o755 },
-    );
-    vi.stubEnv('GH_PATH', fakeGh);
-
-    const commentCooldown = createCooldown('gh', async () => Date.now() + 60_000);
-    const wrapped = withCooldown(client, commentCooldown);
-
-    nextStatus = 429;
-    nextHeaders = { 'retry-after': '60' };
-    nextBody = JSON.stringify({ message: 'Too Many Requests' });
-    await assert.rejects(structureProvider({ httpClient: wrapped }).read('a/b', 1), /HTTP 429/);
-    assert.ok(commentCooldown.until() > Date.now(), 'comment-page 429 starts cooldown');
-    await assert.rejects(getIfChanged('repos/a/b/issues', undefined, client, commentCooldown), /gh is rate limited/);
-
+    // Comment-page 429 is tested in the final test below against the real board ghCooldown.
     // 200 and 304 both clear backoff via succeeded().
     const cleared = createCooldown('gh');
     let succeededCount = 0;
@@ -138,7 +114,7 @@ process.exit(1);
     await source.changes!(0);
     assert.equal(seenIfNoneMatch[2], undefined, 'logout drops stale ETag');
 
-    // Account switch also invalidates cached ETag.
+    // Account switch also invalidates cached ETag, even when another host makes `gh auth status` exit non-zero.
     writeFileSync(stateFile, 'bob');
     assert.equal((await probeGh()).check.result, 'ok');
     await source.changes!(0);
@@ -146,6 +122,47 @@ process.exit(1);
 
     // Explicit invalidation helper clears client cache cleanly.
     invalidateGitHubAuthCache();
+});
+
+test('default board structureProvider 429 triggers ghCooldown and blocks the next poll', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gh-comment-cooldown-'));
+
+    dirs.push(dir);
+
+    const fakeGh = join(dir, 'gh.mjs');
+
+    writeFileSync(
+        fakeGh,
+        `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args[0] === 'api' && args[1] === 'rate_limit') {
+    process.stdout.write(JSON.stringify({resources:{core:{limit:5000,remaining:0,reset:Math.floor(Date.now()/1000)+60}}}));
+    process.exit(0);
+}
+if (args[0] === 'auth' && args[1] === 'token') {
+    process.stdout.write('board-test-token\\n');
+    process.exit(0);
+}
+process.stdout.write(JSON.stringify({number:1,title:'T',body:'',labels:[{name:'linked-work'}],comments:1,updated_at:'1'}));
+`,
+        { mode: 0o755 },
+    );
+    await lookUpTools({ ...process.env, GH_PATH: fakeGh }, false);
+    vi.stubEnv('GH_PATH', fakeGh);
+    vi.stubEnv('GH_TOKEN', '');
+    vi.stubEnv('GITHUB_TOKEN', '');
+    vi.stubGlobal(
+        'fetch',
+        async () =>
+            new Response(JSON.stringify({ message: 'Too Many Requests' }), {
+                status: 429,
+                headers: { 'retry-after': '60' },
+            }),
+    );
+
+    await assert.rejects(structureProvider().read('a/b', 1), /HTTP 429/);
+    assert.ok(ghCooldown.until() > Date.now(), 'default board structureProvider 429 starts ghCooldown');
+    await assert.rejects(getIfChanged('repos/a/b/issues', undefined), /gh is rate limited/);
 });
 
 test('repository role alone never proves token write access', async () => {

@@ -287,11 +287,12 @@ export async function probeGh(): Promise<GhProbe> {
     const version = versionOf(versionRun.stdout);
     const status = await run(['auth', 'status']);
 
-    // Older gh prints the status to stderr.
-    if (status.code === 0) {
-        const account = GH_ACCOUNT.exec(status.stdout || status.stderr)?.[1]?.toLowerCase() ?? 'authenticated';
+    // Older gh prints the status to stderr; another host failing can exit non-zero while github.com reports a switched account.
+    const statusOutput = `${status.stdout}\n${status.stderr}`;
+    const account = GH_ACCOUNT.exec(statusOutput)?.[1]?.toLowerCase();
 
-        recordGhAuthState(account);
+    if (status.code === 0) {
+        recordGhAuthState(account ?? 'authenticated');
 
         return { check: loggedInCheck(version) };
     }
@@ -301,6 +302,8 @@ export async function probeGh(): Promise<GhProbe> {
 
         return { check: { result: 'logged-out', ...(version && { version }), fix: 'gh auth login' } };
     }
+
+    if (account) recordGhAuthState(account);
 
     return failed(status, ['auth', 'status'], version);
 }

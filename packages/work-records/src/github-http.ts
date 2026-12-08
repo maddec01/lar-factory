@@ -99,17 +99,20 @@ export function createGitHubHttpClient(options: GitHubHttpClientOptions = {}): G
     let cachedSource: 'env' | 'gh' | null = null;
     let cachedGhPath: string | undefined;
     let pendingToken: Promise<string> | null = null;
+    let cacheGeneration = 0;
 
     const clearCache = () => {
+        cacheGeneration++;
         cachedToken = null;
         cachedSource = null;
         cachedGhPath = undefined;
+        pendingToken = null;
     };
 
     const loadToken = (): Promise<string> => {
-        const rawEnv = env.GH_TOKEN || env.GITHUB_TOKEN;
+        const rawEnv = env.GH_TOKEN?.trim() ? env.GH_TOKEN : env.GITHUB_TOKEN?.trim() ? env.GITHUB_TOKEN : '';
 
-        if (rawEnv !== undefined && rawEnv.trim() !== '') {
+        if (rawEnv) {
             const token = validateToken(rawEnv);
 
             cachedToken = token;
@@ -128,22 +131,26 @@ export function createGitHubHttpClient(options: GitHubHttpClientOptions = {}): G
         if (pendingToken !== null) return pendingToken;
 
         const ghPath = env.GH_PATH;
-
-        pendingToken = readGhToken()
+        const generation = cacheGeneration;
+        const lookup = readGhToken()
             .then((raw) => {
                 const token = validateToken(raw);
 
-                cachedToken = token;
-                cachedSource = 'gh';
-                cachedGhPath = ghPath;
+                if (generation === cacheGeneration) {
+                    cachedToken = token;
+                    cachedSource = 'gh';
+                    cachedGhPath = ghPath;
+                }
 
                 return token;
             })
             .finally(() => {
-                pendingToken = null;
+                if (pendingToken === lookup) pendingToken = null;
             });
 
-        return pendingToken;
+        pendingToken = lookup;
+
+        return lookup;
     };
 
     const request = async (

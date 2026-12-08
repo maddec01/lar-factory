@@ -16,7 +16,11 @@ import {
 // Reads repository issues and linked PRs through the local `gh` CLI (`gh api graphql`).
 import type { Item, LinkedPr, PickedTicket, RawItem, RawLinkedPr, Searched, TicketMatch } from '@lar-factory/shared';
 import { createGitHubHttpClient, type GitHubHttpClient, type Tagged } from '@lar-factory/work-records/github-http';
-import { clearGithubCommentCache, structureProvider } from '@lar-factory/work-records/tracker-sync';
+import {
+    clearGithubCommentCache,
+    setDefaultGitHubHttpClient,
+    structureProvider,
+} from '@lar-factory/work-records/tracker-sync';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -357,7 +361,7 @@ const rawGitHubHttpClient = createGitHubHttpClient({
 });
 
 /** Wraps a GitHub HTTP client with rate-limit cooldown checks and updates. */
-export function withCooldown(
+function withCooldown(
     client: Pick<GitHubHttpClient, 'getIfChanged'>,
     cooldown: Cooldown = ghCooldown,
 ): Pick<GitHubHttpClient, 'getIfChanged'> {
@@ -397,6 +401,7 @@ export function invalidateGitHubAuthCache(): void {
 }
 
 onGhAuthChange(invalidateGitHubAuthCache);
+setDefaultGitHubHttpClient(boardGitHubHttpClient);
 
 export type { GitHubHttpClient, Tagged };
 

@@ -11,6 +11,7 @@ import { afterEach, expect, test, vi } from 'vite-plus/test';
 
 import { trackerDigest } from './tracker-cache.ts';
 import {
+    clearGithubCommentCache,
     readStructureSnapshot,
     structureProvider,
     type StructureProvider,
@@ -281,6 +282,52 @@ if(method!=='GET')save();
     });
     writeFileSync(state, JSON.stringify(fixture));
     await expect(provider.read('team/server', 1)).rejects.toThrow('concurrent tracker versions');
+
+    // In-flight comment reads invalidated by clearGithubCommentCache() must not repopulate the cache.
+    const cacheDir = handles.at(-1)!.dir;
+    const raceGh = join(cacheDir, 'race-gh.mjs');
+
+    writeFileSync(
+        raceGh,
+        `#!/usr/bin/env node
+process.stdout.write(JSON.stringify({number:2,html_url:'https://github.com/team/server/issues/2',body:'',labels:[{name:'linked-work'}],comments:1,updated_at:'1'}));
+`,
+        { mode: 0o755 },
+    );
+    vi.stubEnv('GH_PATH', raceGh);
+
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => (markStarted = resolve));
+    let releaseComment!: () => void;
+    let commentCalls = 0;
+    const seenEtags: (string | undefined)[] = [];
+    const racingProvider = structureProvider({
+        httpClient: {
+            async getIfChanged<T>(_path: string, etag?: string) {
+                commentCalls++;
+                seenEtags.push(etag);
+
+                if (commentCalls === 1) {
+                    const gate = new Promise<void>((resolve) => (releaseComment = resolve));
+
+                    markStarted();
+                    await gate;
+
+                    return { etag: '"stale-etag"', body: [] as unknown as T };
+                }
+
+                return { etag: '"fresh-etag"', body: [] as unknown as T };
+            },
+        },
+    });
+    const inFlight = racingProvider.read('team/server', 2);
+
+    await started;
+    clearGithubCommentCache();
+    releaseComment();
+    await inFlight;
+    await racingProvider.read('team/server', 2);
+    expect(seenEtags).toEqual([undefined, undefined]);
 }, 30_000);
 
 test('untrusted snapshot shape and repository mismatches fail before any context reads or import writes', async () => {

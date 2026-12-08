@@ -89,9 +89,17 @@ const repoFromUrl = (url: string, setups: readonly RepositorySetup[], hint?: str
 };
 
 const githubCommentPages = new Map<string, { etag?: string; comments: { body: string }[] }>();
+let commentCacheGeneration = 0;
+let defaultStructureHttpClient: Pick<GitHubHttpClient, 'getIfChanged'> = defaultGitHubHttpClient;
+
+/** Configures the shared GitHub HTTP client used by default `structureProvider()` calls in the host process. */
+export function setDefaultGitHubHttpClient(client: Pick<GitHubHttpClient, 'getIfChanged'>): void {
+    defaultStructureHttpClient = client;
+}
 
 /** Clears cached GitHub comment-page ETags and bodies, e.g. after local `gh` auth changes. */
 export function clearGithubCommentCache(): void {
+    commentCacheGeneration++;
     githubCommentPages.clear();
 }
 
@@ -99,7 +107,7 @@ export function clearGithubCommentCache(): void {
 export function structureProvider(options?: {
     httpClient?: Pick<GitHubHttpClient, 'getIfChanged'>;
 }): StructureProvider {
-    const httpClient = options?.httpClient ?? defaultGitHubHttpClient;
+    const httpClient = options?.httpClient ?? defaultStructureHttpClient;
     const github = async (path: string, method = 'GET', body?: unknown) =>
         JSON.parse(
             await providerCommand(
@@ -111,6 +119,7 @@ export function structureProvider(options?: {
     const pageCache = githubCommentPages;
     const commentPage = async (path: string): Promise<{ body: string }[]> => {
         const cacheKey = `${process.env.GH_PATH ?? 'gh'}:${path}`;
+        const generation = commentCacheGeneration;
         const cached = pageCache.get(cacheKey);
         const answer = await httpClient.getIfChanged<{ body: string }[]>(path, cached?.etag);
 
@@ -120,7 +129,9 @@ export function structureProvider(options?: {
             throw new Error(`GitHub API GET ${path} returned HTTP 304 without a cached response.`);
         }
 
-        pageCache.set(cacheKey, { etag: answer.etag, comments: answer.body });
+        if (generation === commentCacheGeneration) {
+            pageCache.set(cacheKey, { etag: answer.etag, comments: answer.body });
+        }
 
         return answer.body;
     };

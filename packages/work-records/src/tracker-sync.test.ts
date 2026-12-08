@@ -778,13 +778,15 @@ test('structureProvider routes GitHub POST and PATCH mutations through httpClien
         },
     ]);
 
-    // A non-422 error whose repository path contains "422" must not be mistaken for a 422 race.
+    // A non-422 error whose repository path or response detail contains "HTTP 422" must not be mistaken for a 422 race.
     const repo422Writes: string[] = [];
     const repo422Provider = structureProvider({
         httpClient: {
             async get<T>(path: string) {
                 if (path === 'repos/team/app-422/labels/linked-work')
-                    throw new Error(`GitHub API GET ${path} failed: HTTP 404: Not Found`);
+                    throw Object.assign(new Error(`GitHub API GET ${path} failed: HTTP 404: Not Found`), {
+                        status: 404,
+                    });
 
                 return { number: 7, title: 'T', body: 'B', labels: [], updated_at: '1' } as unknown as T;
             },
@@ -792,7 +794,12 @@ test('structureProvider routes GitHub POST and PATCH mutations through httpClien
                 repo422Writes.push(path);
 
                 if (path === 'repos/team/app-422/labels')
-                    throw new Error(`GitHub API POST ${path} failed: HTTP 403: Forbidden`);
+                    throw Object.assign(
+                        new Error(`GitHub API POST ${path} failed: HTTP 403: HTTP 422 already_exists`),
+                        {
+                            status: 403,
+                        },
+                    );
 
                 return {} as unknown as T;
             },
@@ -805,6 +812,19 @@ test('structureProvider routes GitHub POST and PATCH mutations through httpClien
             ticket422,
             writeTrackerStructure(ticket422.body, { ...structure, repository: 'team/app-422' }),
         ),
-    ).rejects.toThrow(/HTTP 403: Forbidden/);
+    ).rejects.toThrow(/HTTP 403: HTTP 422 already_exists/);
     expect(repo422Writes).toEqual(['repos/team/app-422/labels']);
+
+    // An empty or unreadable mutation response is rejected before constructing a ticket.
+    const emptyProvider = structureProvider({
+        httpClient: {
+            async post() {
+                return undefined;
+            },
+        },
+    });
+
+    await expect(emptyProvider.create('team/server', 'Created', 'Body')).rejects.toThrow(
+        'GitHub returned an unreadable response.',
+    );
 });

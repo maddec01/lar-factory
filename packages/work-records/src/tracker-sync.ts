@@ -67,6 +67,14 @@ export interface StructureProvider {
 
 const sha = (value: string) => createHash('sha256').update(value).digest('hex');
 const fail = (error: unknown) => (error instanceof Error ? error.message : String(error));
+const httpErrorStatus = (error: unknown): number | null => {
+    if (error && typeof error === 'object' && typeof (error as { status?: unknown }).status === 'number')
+        return (error as { status: number }).status;
+
+    const match = /^GitHub API [A-Z]+ [^\s]+ failed: HTTP (\d+)(?::|$)/.exec(fail(error));
+
+    return match ? Number(match[1]) : null;
+};
 const numberOf = (reference: string) => Number(reference.slice(reference.lastIndexOf('#') + 1));
 /** A text field of a GitHub or Azure DevOps reply; anything but text reads as empty. */
 const textField = (value: unknown): string => (typeof value === 'string' ? value : '');
@@ -212,7 +220,7 @@ export function structureProvider(options?: {
             try {
                 await restGet<Record<string, unknown>>(`repos/${repository}/labels/${STRUCTURE_LABEL}`);
             } catch (error) {
-                if (!/\bHTTP 404\b/.test(fail(error))) throw error;
+                if (httpErrorStatus(error) !== 404) throw error;
 
                 try {
                     await github(`repos/${repository}/labels`, 'POST', {
@@ -221,7 +229,7 @@ export function structureProvider(options?: {
                         description: 'Concept and cross-repository relationships',
                     });
                 } catch (createError) {
-                    if (!/\bHTTP 422\b/.test(fail(createError))) throw createError;
+                    if (httpErrorStatus(createError) !== 422) throw createError;
                 }
             }
 

@@ -13,6 +13,7 @@
         "./create-ticket": "./src/create-ticket.ts",
         "./spec-sync": "./src/spec-sync.ts",
         "./tracker-sync": "./src/tracker-sync.ts",
+        "./github-http": "./src/github-http.ts",
         "./reviewer-selection": "./src/reviewer-selection.ts",
         "./run-settings": "./src/run-settings.ts",
         "./factory-settings": "./src/factory-settings.ts"

@@ -7,6 +7,7 @@ import {
     fetchIssues,
     fetchRepoIssues,
     getIfChanged,
+    type GitHubHttpClient,
     findIssues,
     observeIssue,
     readIssue,
@@ -15,8 +16,12 @@ import {
 /** How many of the latest updated issues and PRs a change check lists; when all of them changed, the whole source reads. */
 const CHANGES_PAGE = 30;
 
-/** `run` stands in for gh in tests; the github.ts functions use gh when it is undefined. */
-export function repoIssues(repo: string, run?: (args: string[]) => Promise<string>): ItemSource {
+/** `run` and `httpClient` stand in for gh and the GitHub HTTP client in tests. */
+export function repoIssues(
+    repo: string,
+    run?: (args: string[]) => Promise<string>,
+    httpClient?: Pick<GitHubHttpClient, 'getIfChanged'>,
+): ItemSource {
     // Whether a read succeeded, after which a read searches the closed issues only when their one page might miss some.
     let readOnce = false;
     // The last change check's ETag, so the next one is a free 304 while nothing changed.
@@ -37,7 +42,7 @@ export function repoIssues(repo: string, run?: (args: string[]) => Promise<strin
             const answer = await getIfChanged<{ html_url: string; updated_at: string; closed_at: string | null }[]>(
                 `repos/${repo}/issues?state=all&sort=updated&direction=desc&per_page=${CHANGES_PAGE}`,
                 etag,
-                run,
+                httpClient,
             );
 
             if (!answer) return [];

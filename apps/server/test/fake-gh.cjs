@@ -64,21 +64,6 @@ if (args[0] === 'api' && args[1] === 'rate_limit') {
     process.exit(0);
 }
 
-// A change check while nothing changed is a 304, which costs no quota either, so only an answer that changed is a call.
-// options.changes sets the issues it lists.
-if (args[0] === 'api' && args[1] === '-i') {
-    if (!options.changes) {
-        process.stderr.write('gh: HTTP 304\n');
-        process.exit(1);
-    }
-
-    fs.appendFileSync(process.env.FAKE_GH_STATE + '.calls', JSON.stringify(args) + '\n');
-    process.stdout.write(
-        `HTTP/2.0 200 OK\r\nEtag: W/"${options.changes.length}"\r\n\r\n${JSON.stringify(options.changes)}`,
-    );
-    process.exit(0);
-}
-
 fs.appendFileSync(process.env.FAKE_GH_STATE + '.calls', JSON.stringify(args) + '\n');
 
 const WORKFLOW_LABELS = [
@@ -97,6 +82,17 @@ const WORKFLOW_LABELS = [
 const main = async () => {
     if (args[0] === '--version')
         return void process.stdout.write(`gh version ${options.ghVersion ?? '2.96.0'} (2026-09-01)\n`);
+
+    if (args[0] === 'auth' && args[1] === 'token') {
+        if (options.ghAuth === 'logged-out') {
+            process.stderr.write('no oauth token found for github.com\n');
+            process.exitCode = 1;
+
+            return;
+        }
+
+        return void process.stdout.write(`${options.ghToken ?? 'fake-gh-token'}\n`);
+    }
 
     if (args[0] === 'auth' && args[1] === 'status') {
         // options.authHold names a file the check waits for, as a slow gh.

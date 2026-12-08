@@ -15,6 +15,7 @@ import {
 } from '@lar-factory/shared';
 // Reads repository issues and linked PRs through the local `gh` CLI (`gh api graphql`).
 import type { Item, LinkedPr, PickedTicket, RawItem, RawLinkedPr, Searched, TicketMatch } from '@lar-factory/shared';
+import { createGitHubHttpClient, type GitHubHttpClient, type Tagged } from '@lar-factory/work-records/github-http';
 import { structureProvider } from '@lar-factory/work-records/tracker-sync';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -22,7 +23,7 @@ import { join } from 'node:path';
 
 import { AccessLost, NotFound, type TicketObservation } from '../items/item-source.ts';
 import { loopTrace } from '../startup/loop-trace.ts';
-import { createCooldown } from '../tools/cooldown.ts';
+import { createCooldown, type Cooldown } from '../tools/cooldown.ts';
 import { runTool } from '../tools/run-tool.ts';
 import { missingTool, toolCommand } from '../tools/tools.ts';
 
@@ -323,38 +324,63 @@ const CLOCK_SKEW_MS = 30_000;
 /** Whether something updated at `at`, as GitHub dates it, changed since `since`, in ms since the epoch. */
 export const changedSince = (at: string, since: number) => Date.parse(at) >= since - CLOCK_SKEW_MS;
 
-/** A REST answer and the ETag to ask for it again with. */
-export interface Tagged<T> {
-    etag: string | undefined;
-    body: T;
+/** Reads the local `gh` token once through the server's resolved `gh` binary; never includes stdout in errors. */
+async function readServerGhToken(): Promise<string> {
+    const command = toolCommand('gh');
+
+    if (!command) throw new Error(`${missingTool('gh')}. Install it with \`brew install gh\` or set GH_PATH.`);
+
+    const result = await runTool(command.file, ['auth', 'token'], {
+        env: command.env,
+        timeout: 10_000,
+    });
+
+    if (result.code !== 0) {
+        const reason =
+            result.stderr.trim() ||
+            (typeof result.code === 'string'
+                ? result.code
+                : result.code === null
+                  ? 'timed out after 10 s'
+                  : `exit ${result.code}`);
+
+        throw new Error(`gh auth token failed: ${reason}`);
+    }
+
+    return result.stdout;
 }
+
+/** Shared in-process HTTP client for conditional GitHub REST reads; reuses one cached token in memory. */
+const githubHttpClient = createGitHubHttpClient({
+    readGhToken: readServerGhToken,
+    parseJson: (text) => loopTrace.span('gh parse', () => JSON.parse(text)),
+});
+
+export type { GitHubHttpClient, Tagged };
 
 /**
  * The JSON at a REST path, or null when it's unchanged since the answer `etag` tagged. GitHub answers an unchanged path
- * with a 304, which costs no quota, so a change check can ask every few seconds.
+ * with a 304, which costs no quota, so a change check can ask every few seconds without starting a `gh` process.
  */
 export async function getIfChanged<T>(
     path: string,
     etag: string | undefined,
-    run: (args: string[]) => Promise<string> = gh,
+    client: Pick<GitHubHttpClient, 'getIfChanged'> = githubHttpClient,
+    cooldown: Cooldown = ghCooldown,
 ): Promise<Tagged<T> | null> {
-    let out: string;
+    cooldown.check();
 
     try {
-        out = await run(['api', '-i', ...(etag ? ['-H', `If-None-Match: ${etag}`] : []), path]);
+        const answer = await client.getIfChanged<T>(path, etag);
+
+        cooldown.succeeded();
+
+        return answer;
     } catch (err) {
-        if (/\b304\b/.test(message(err))) return null;
+        await cooldown.failed(message(err));
 
         throw err;
     }
-
-    const split = /\r?\n\r?\n/.exec(out);
-    const head = split ? out.slice(0, split.index) : '';
-
-    return {
-        etag: /^etag:\s*(.+?)\s*$/im.exec(head)?.[1],
-        body: loopTrace.span('gh parse', () => JSON.parse(split ? out.slice(split.index + split[0].length) : out)) as T,
-    };
 }
 
 /** Check list access without loading issue bodies, history or PR evidence. */
@@ -564,7 +590,12 @@ async function boardItems(raws: RawItem[], search = searchOnce()): Promise<Item[
             const content = raw.content!;
 
             try {
-                content.body = (await structureProvider().read(content.repository.nameWithOwner, content.number)).body;
+                content.body = (
+                    await structureProvider({ httpClient: githubHttpClient }).read(
+                        content.repository.nameWithOwner,
+                        content.number,
+                    )
+                ).body;
             } catch (error) {
                 content.trackerError = message(error);
             }

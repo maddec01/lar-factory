@@ -23,6 +23,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 
+import { defaultGitHubHttpClient, type GitHubHttpClient } from './github-http.ts';
 import { type TrackerSnapshot } from './tracker-cache.ts';
 import { validateTrackerSnapshot } from './tracker-snapshot.ts';
 import type { WorkRecords } from './work-records.ts';
@@ -90,7 +91,8 @@ const repoFromUrl = (url: string, setups: readonly RepositorySetup[], hint?: str
 const githubCommentPages = new Map<string, { etag?: string; comments: { body: string }[] }>();
 
 /** Local CLI login transport, with Azure safety enforced in providerCommand before execution. */
-export function structureProvider(): StructureProvider {
+export function structureProvider(options?: { httpClient?: GitHubHttpClient }): StructureProvider {
+    const httpClient = options?.httpClient ?? defaultGitHubHttpClient;
     const github = async (path: string, method = 'GET', body?: unknown) =>
         JSON.parse(
             await providerCommand(
@@ -103,30 +105,17 @@ export function structureProvider(): StructureProvider {
     const commentPage = async (path: string): Promise<{ body: string }[]> => {
         const cacheKey = `${process.env.GH_PATH ?? 'gh'}:${path}`;
         const cached = pageCache.get(cacheKey);
-        let raw: string;
+        const answer = await httpClient.getIfChanged<{ body: string }[]>(path, cached?.etag);
 
-        try {
-            raw = await providerCommand('gh', [
-                'api',
-                '-i',
-                path,
-                '--method',
-                'GET',
-                ...(cached?.etag ? ['-H', `If-None-Match: ${cached.etag}`] : []),
-            ]);
-        } catch (error) {
-            if (cached && /\b304\b/.test(fail(error))) return cached.comments;
+        if (!answer) {
+            if (cached) return cached.comments;
 
-            throw error;
+            throw new Error(`GitHub API GET ${path} returned HTTP 304 without a cached response.`);
         }
 
-        const split = /\r?\n\r?\n/.exec(raw);
-        const headers = split ? raw.slice(0, split.index) : '';
-        const comments = JSON.parse(split ? raw.slice(split.index + split[0].length) : raw) as { body: string }[];
+        pageCache.set(cacheKey, { etag: answer.etag, comments: answer.body });
 
-        pageCache.set(cacheKey, { etag: /^etag:\s*(.+?)\s*$/im.exec(headers)?.[1], comments });
-
-        return comments;
+        return answer.body;
     };
     const latestMetadata = async (repository: string, number: number, count: number, original: string) => {
         const ownUrl = ticketUrl(repository, number);

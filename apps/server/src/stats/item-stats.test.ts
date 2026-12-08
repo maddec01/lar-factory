@@ -677,3 +677,226 @@ test('itemStats populates Antigravity tokens and API cost with model alias and r
 
     assert.ok(Math.abs((actual?.costUsd ?? NaN) - expectedCost) < 1e-9, `${actual?.costUsd} is not ${expectedCost}`);
 });
+
+test('itemStats makes no Cursor HTTP requests when no session has driver cursor', async (t) => {
+    const home = tempDir(t, 'lar-no-cursor-home-');
+    let fetchCalls = 0;
+
+    claudeHome(
+        t,
+        { 'claude-only': { main: [assistant('m1', 100, 0, 0, 50, 'claude-sonnet-4-5')] } },
+        join(home, '.claude'),
+    );
+
+    const db = statsDb(t, [
+        {
+            id: 't-claude',
+            messages: [`Build ${REPO}#106`],
+            sessions: ['claude-only'],
+            turns: [turn('t-claude-1')],
+        },
+    ]);
+    const stats = await reader(db, {
+        home,
+        cursorFetch: async () => {
+            fetchCalls++;
+
+            return new Response('{}', { status: 200 });
+        },
+    });
+
+    assert.equal(stats(REPO, 106)?.tokens, 150);
+    assert.equal(fetchCalls, 0);
+});
+
+test('itemStats attributes Cursor remote usage by conversationId with rateModel, aliases, overrides, reportedCostUsd, and global dedupe', async (t) => {
+    const stateDir = tempDir(t, 'lar-cursor-state-');
+    const secretsDir = join(stateDir, 'secrets');
+    const settingsPath = join(stateDir, 'settings.json');
+    const token = [
+        Buffer.from(JSON.stringify({ alg: 'HS256' })).toString('base64url'),
+        Buffer.from(JSON.stringify({ sub: 'cursor-acct-1', exp: Math.floor((NOW + 600_000) / 1000) })).toString(
+            'base64url',
+        ),
+        'sig',
+    ].join('.');
+
+    mkdirSync(secretsDir, { recursive: true });
+    // Stored sign-in credential for the default `cursor` instance.
+    writeFileSync(
+        join(secretsDir, `provider-auth-${createHash('sha256').update('6:cursorcursor').digest('hex')}.bin`),
+        JSON.stringify({
+            version: 1,
+            backendUrl: 'https://api2.cursor.sh',
+            apiKey: 'stored-cursor-key',
+            createdAtMs: NOW - 60_000,
+            apiKeyExpiresAtMs: NOW + 600_000,
+        }),
+    );
+    writeFileSync(
+        settingsPath,
+        JSON.stringify({
+            providerInstances: {
+                'cursor-work': {
+                    driver: 'cursor',
+                    environment: [{ name: 'CURSOR_API_KEY', value: 'env-cursor-key' }],
+                },
+            },
+            usageModelAliases: {
+                'cursor-alias-model': 'cursor-grok-3-fast',
+            },
+            usagePriceOverrides: {
+                'cursor-override-model': { inputCostPerMillionTokens: 10, outputCostPerMillionTokens: 20 },
+            },
+        }),
+    );
+
+    const cursorFetch: typeof fetch = async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        const auth = (init?.headers as Record<string, string>)?.authorization;
+
+        if (url.endsWith('/auth/exchange_user_api_key')) {
+            return new Response(JSON.stringify({ accessToken: token }), { status: 200 });
+        }
+
+        if (url.endsWith('/GetTeams')) return new Response(JSON.stringify({ teams: [] }), { status: 200 });
+
+        if (url.endsWith('/GetMe')) return new Response(JSON.stringify({ userId: 9 }), { status: 200 });
+
+        if (url.endsWith('/GetFilteredUsageEvents')) {
+            assert.equal(auth, `Bearer ${token}`);
+
+            return new Response(
+                JSON.stringify({
+                    totalUsageEventsCount: 3,
+                    usageEventsDisplay: [
+                        // Matched via reportedCostUsd (totalCents = 25 => $0.25)
+                        {
+                            timestamp: String(NOW - 10_000),
+                            model: 'cursor-claude-sonnet-4-5-high',
+                            conversationId: 'conv-a',
+                            tokenUsage: { inputTokens: 1_000, outputTokens: 200, totalCents: 25 },
+                        },
+                        // Matched via alias -> cursor-grok-3-fast -> cursorRateModel -> xai/grok-3
+                        {
+                            timestamp: String(NOW - 8_000),
+                            model: 'cursor-alias-model',
+                            conversationId: 'conv-a',
+                            tokenUsage: { inputTokens: 500, outputTokens: 100 },
+                        },
+                        // Matched via price override (beats reportedCostUsd)
+                        {
+                            timestamp: String(NOW - 6_000),
+                            model: 'cursor-override-model',
+                            conversationId: 'conv-b',
+                            tokenUsage: { inputTokens: 100_000, outputTokens: 50_000, totalCents: 999 },
+                        },
+                    ],
+                }),
+                { status: 200 },
+            );
+        }
+
+        return new Response('not found', { status: 404 });
+    };
+
+    const db = statsDb(t, [
+        {
+            id: 't-cur-1',
+            messages: [`Build ${REPO}#107`],
+            sessions: [{ driver: 'cursor', instance: 'cursor', session: 'conv-a', createdAt: '2026-10-20T08:00:00Z' }],
+            turns: [turn('t-cur-1-turn')],
+        },
+        {
+            id: 't-cur-2',
+            messages: [`Build ${REPO}#108`],
+            sessions: [
+                { driver: 'cursor', instance: 'cursor-work', session: 'conv-b', createdAt: '2026-10-20T08:05:00Z' },
+            ],
+            turns: [turn('t-cur-2-turn')],
+        },
+    ]);
+    const rates = usageRates(t, {
+        'xai/grok-3': { input_cost_per_token: 2e-6, output_cost_per_token: 8e-6 },
+    });
+    const stats = await reader(db, { settings: settingsPath, rates, cursorFetch });
+
+    const item107 = stats(REPO, 107);
+    const expected107Cost = 0.25 + 500 * 2e-6 + 100 * 8e-6;
+
+    assert.equal(item107?.tokens, 1_000 + 200 + 500 + 100);
+    assert.ok(
+        Math.abs((item107?.costUsd ?? NaN) - expected107Cost) < 1e-9,
+        `${item107?.costUsd} != ${expected107Cost}`,
+    );
+
+    const item108 = stats(REPO, 108);
+
+    // Override: 100k * $10/M + 50k * $20/M = $1 + $1 = $2
+    assert.equal(item108?.tokens, 150_000);
+    assert.ok(Math.abs((item108?.costUsd ?? NaN) - 2) < 1e-9, `${item108?.costUsd} != 2`);
+});
+
+test('itemStats preserves non-Cursor stats and timing when Cursor credentials are expired or remote fetch fails', async (t) => {
+    const home = tempDir(t, 'lar-cursor-fail-home-');
+    const stateDir = tempDir(t, 'lar-cursor-fail-state-');
+    const secretsDir = join(stateDir, 'secrets');
+    const settingsPath = join(stateDir, 'settings.json');
+
+    mkdirSync(secretsDir, { recursive: true });
+    // Expired stored credential for `cursor`.
+    writeFileSync(
+        join(secretsDir, `provider-auth-${createHash('sha256').update('6:cursorcursor').digest('hex')}.bin`),
+        JSON.stringify({
+            version: 1,
+            backendUrl: 'https://api2.cursor.sh',
+            apiKey: 'expired-key',
+            createdAtMs: NOW - 120_000,
+            apiKeyExpiresAtMs: NOW - 1_000,
+        }),
+    );
+    writeFileSync(
+        settingsPath,
+        JSON.stringify({
+            providerInstances: {
+                'cursor-failing': {
+                    driver: 'cursor',
+                    environment: [{ name: 'CURSOR_API_KEY', value: 'bad-remote-key' }],
+                },
+            },
+        }),
+    );
+    claudeHome(
+        t,
+        { 'claude-coexist': { main: [assistant('m1', 200, 0, 0, 100, 'claude-sonnet-4-5')] } },
+        join(home, '.claude'),
+    );
+
+    const db = statsDb(t, [
+        {
+            id: 't-mixed',
+            messages: [`Build ${REPO}#109`],
+            sessions: [
+                { driver: 'cursor', instance: 'cursor', session: 'conv-expired' },
+                { driver: 'cursor', instance: 'cursor-failing', session: 'conv-fail' },
+                { driver: 'claudeAgent', instance: 'claudeAgent', session: 'claude-coexist' },
+            ],
+            turns: [turn('t-mixed-1')],
+        },
+    ]);
+    const rates = usageRates(t, {
+        'claude-sonnet-4-5': { input_cost_per_token: 3e-6, output_cost_per_token: 15e-6 },
+    });
+    const stats = await reader(db, {
+        home,
+        settings: settingsPath,
+        rates,
+        cursorFetch: async () => new Response('upstream error', { status: 503 }),
+    });
+    const actual = stats(REPO, 109);
+
+    assert.equal(actual?.agentMs, 10 * MIN);
+    assert.equal(actual?.wallMs, 10 * MIN);
+    assert.equal(actual?.tokens, 300);
+    assert.ok(Math.abs((actual?.costUsd ?? NaN) - (200 * 3e-6 + 100 * 15e-6)) < 1e-9);
+});

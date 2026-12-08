@@ -444,3 +444,265 @@ test('oversized streamed responses are canceled before parsing and stalled Graph
         timeoutSpy.mockRestore();
     }
 });
+
+test('plain GET and getWithHeaders pin api.github.com, read response headers, retry once on 401, and format rate limits', async () => {
+    const requests: { url: string; headers: Record<string, string>; method?: string; redirect?: string }[] = [];
+    const tokens = ['stale-rest-token', 'fresh-rest-token'];
+    let tokenReads = 0;
+    const client = createGitHubHttpClient({
+        env: {},
+        readGhToken: async () => `${tokens[tokenReads++]!}\n`,
+        fetch: async (input, init) => {
+            const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+            const headers = (init?.headers ?? {}) as Record<string, string>;
+
+            requests.push({ url, headers, method: init?.method, redirect: init?.redirect });
+
+            if (headers.Authorization === 'Bearer stale-rest-token')
+                return new Response(JSON.stringify({ message: 'Bad credentials' }), { status: 401 });
+
+            if (url.endsWith('/repos/a/b')) {
+                return new Response(JSON.stringify({ private: false, has_issues: true }), {
+                    status: 200,
+                    headers: { 'x-oauth-scopes': 'repo, read:org' },
+                });
+            }
+
+            return new Response(JSON.stringify({ resources: { core: { remaining: 5000 } } }), { status: 200 });
+        },
+    });
+
+    // get() triggers 401 refresh retry once, then caches the refreshed token.
+    expect(await client.get<{ resources: { core: { remaining: number } } }>('rate_limit')).toEqual({
+        resources: { core: { remaining: 5000 } },
+    });
+
+    const withHeaders = await client.getWithHeaders<{ private: boolean; has_issues: boolean }>('/repos/a/b');
+
+    expect(withHeaders.body).toEqual({ private: false, has_issues: true });
+    expect(withHeaders.headers.get('x-oauth-scopes')).toBe('repo, read:org');
+    expect(tokenReads).toBe(2);
+    expect(requests).toHaveLength(3);
+    expect(requests[0]).toMatchObject({
+        url: 'https://api.github.com/rate_limit',
+        method: 'GET',
+        redirect: 'manual',
+        headers: {
+            Accept: 'application/vnd.github+json',
+            'X-GitHub-Api-Version': '2022-11-28',
+            Authorization: 'Bearer stale-rest-token',
+            'User-Agent': 'lar-factory',
+        },
+    });
+    expect(requests[1]!.headers.Authorization).toBe('Bearer fresh-rest-token');
+    expect(requests[2]!.url).toBe('https://api.github.com/repos/a/b');
+    expect(requests[2]!.headers.Authorization).toBe('Bearer fresh-rest-token');
+
+    // Rate-limit error formatting on HTTP 403 with x-ratelimit-remaining: 0 and HTTP 429.
+    const forbiddenRateLimited = createGitHubHttpClient({
+        env: { GH_TOKEN: 'valid-token' },
+        fetch: async () =>
+            new Response(JSON.stringify({ message: 'Forbidden' }), {
+                status: 403,
+                headers: { 'x-ratelimit-remaining': '0' },
+            }),
+    });
+
+    await expect(forbiddenRateLimited.get('repos/a/b/labels')).rejects.toThrow(
+        /GitHub API GET repos\/a\/b\/labels failed: HTTP 403: rate limit exceeded \(Forbidden\)/,
+    );
+
+    const tooManyRequests = createGitHubHttpClient({
+        env: { GH_TOKEN: 'valid-token' },
+        fetch: async () =>
+            new Response(JSON.stringify({ message: 'Slow down' }), {
+                status: 429,
+                headers: { 'retry-after': '60' },
+            }),
+    });
+
+    await expect(tooManyRequests.getWithHeaders('repos/a/b')).rejects.toThrow(
+        /GitHub API GET repos\/a\/b failed: HTTP 429: rate limit exceeded \(Slow down\)/,
+    );
+});
+
+test('getPages traverses same-origin Link rel="next" pages, rejects off-origin Link URLs, and enforces maxPages', async () => {
+    const requestedUrls: string[] = [];
+    const paginated = createGitHubHttpClient({
+        env: { GH_TOKEN: 'valid-token' },
+        fetch: async (input) => {
+            const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+
+            requestedUrls.push(url);
+
+            if (url === 'https://api.github.com/repos/a/b/issues?labels=bug,help&per_page=2') {
+                return new Response(JSON.stringify([{ id: 1 }, { id: 2 }]), {
+                    status: 200,
+                    headers: {
+                        link: '<https://api.github.com/repos/a/b/issues?labels=bug,help&per_page=2&page=2>; rel="next", <https://api.github.com/repos/a/b/issues?labels=bug,help&per_page=2&page=3>; rel="last"',
+                    },
+                });
+            }
+
+            if (url.endsWith('&page=2')) {
+                return new Response(JSON.stringify([{ id: 3 }]), {
+                    status: 200,
+                    headers: {
+                        link: '<https://api.github.com/repos/a/b/issues?labels=bug,help&per_page=2&page=1>; rel="prev", <https://api.github.com/repos/a/b/issues?labels=bug,help&per_page=2&page=3>; rel="next"',
+                    },
+                });
+            }
+
+            return new Response(JSON.stringify([{ id: 4 }]), {
+                status: 200,
+                headers: {
+                    link: '<https://api.github.com/repos/a/b/issues?labels=bug,help&per_page=2&page=2>; rel="prev"',
+                },
+            });
+        },
+    });
+
+    const pages = await paginated.getPages<{ id: number }[]>('repos/a/b/issues?labels=bug,help&per_page=2', {
+        maxPages: 3,
+    });
+
+    expect(pages).toEqual([[{ id: 1 }, { id: 2 }], [{ id: 3 }], [{ id: 4 }]]);
+    expect(requestedUrls).toEqual([
+        'https://api.github.com/repos/a/b/issues?labels=bug,help&per_page=2',
+        'https://api.github.com/repos/a/b/issues?labels=bug,help&per_page=2&page=2',
+        'https://api.github.com/repos/a/b/issues?labels=bug,help&per_page=2&page=3',
+    ]);
+
+    // Off-origin Link rel="next" URL is rejected before making a second request.
+    let offOriginCalls = 0;
+    const offOrigin = createGitHubHttpClient({
+        env: { GH_TOKEN: 'valid-token' },
+        fetch: async () => {
+            offOriginCalls++;
+
+            return new Response(JSON.stringify([{ id: 1 }]), {
+                status: 200,
+                headers: { link: '<https://evil.example/repos/a/b/issues?page=2>; rel="next"' },
+            });
+        },
+    });
+
+    await expect(offOrigin.getPages('repos/a/b/issues')).rejects.toThrow(/blocked off-origin Link URL/);
+    expect(offOriginCalls).toBe(1);
+
+    // Page-limit guard stops before fetching beyond maxPages.
+    let runawayCalls = 0;
+    const runaway = createGitHubHttpClient({
+        env: { GH_TOKEN: 'valid-token' },
+        fetch: async () => {
+            runawayCalls++;
+
+            return new Response(JSON.stringify([{ page: runawayCalls }]), {
+                status: 200,
+                headers: {
+                    link: `<https://api.github.com/repos/a/b/issues?page=${runawayCalls + 1}>; rel="next"`,
+                },
+            });
+        },
+    });
+
+    await expect(runaway.getPages('repos/a/b/issues', { maxPages: 2 })).rejects.toThrow(/pagination exceeded 2 pages/);
+    expect(runawayCalls).toBe(2);
+});
+
+test('getPages enforces a cumulative byte budget across pages and cancels overflowing streams before parsing', async () => {
+    const page1Payload = JSON.stringify([{ body: 'a'.repeat(40) }]); // ~54 bytes
+    const page2Payload = JSON.stringify([{ body: 'b'.repeat(40) }]); // ~54 bytes; individually < 80, combined > 80
+    let page2Canceled = false;
+    let parseCalls = 0;
+    const client = createGitHubHttpClient({
+        env: { GH_TOKEN: 'valid-token' },
+        maxResponseBytes: 80,
+        parseJson: (text) => {
+            parseCalls++;
+
+            return JSON.parse(text);
+        },
+        fetch: async (input) => {
+            const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+
+            if (url === 'https://api.github.com/repos/a/b/issues?per_page=1') {
+                return new Response(page1Payload, {
+                    status: 200,
+                    headers: { link: '<https://api.github.com/repos/a/b/issues?per_page=1&page=2>; rel="next"' },
+                });
+            }
+
+            const bytes = new TextEncoder().encode(page2Payload);
+            let offset = 0;
+
+            return new Response(
+                new ReadableStream<Uint8Array>({
+                    pull(controller) {
+                        if (offset >= bytes.byteLength) {
+                            controller.close();
+
+                            return;
+                        }
+
+                        const next = bytes.subarray(offset, offset + 20);
+
+                        offset += next.byteLength;
+                        controller.enqueue(next);
+                    },
+                    cancel() {
+                        page2Canceled = true;
+                    },
+                }),
+                { status: 200 },
+            );
+        },
+    });
+
+    await expect(client.getPages('repos/a/b/issues?per_page=1')).rejects.toThrow(
+        /paginated response exceeded 80 bytes/,
+    );
+    expect(page2Canceled).toBe(true);
+    expect(parseCalls).toBe(1);
+});
+
+test('getPages resolves relative Link rel="next" URLs against the final URL after same-origin redirects', async () => {
+    const requestedUrls: string[] = [];
+    const client = createGitHubHttpClient({
+        env: { GH_TOKEN: 'valid-token' },
+        fetch: async (input) => {
+            const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+
+            requestedUrls.push(url);
+
+            if (url === 'https://api.github.com/repositories/42/issues?per_page=1') {
+                return new Response(null, {
+                    status: 301,
+                    headers: { location: '/repos/new-owner/new-repo/issues?per_page=1' },
+                });
+            }
+
+            if (url === 'https://api.github.com/repos/new-owner/new-repo/issues?per_page=1') {
+                return new Response(JSON.stringify([{ id: 1 }]), {
+                    status: 200,
+                    headers: { link: '<issues?per_page=1&page=2>; rel="next"' },
+                });
+            }
+
+            if (url === 'https://api.github.com/repos/new-owner/new-repo/issues?per_page=1&page=2') {
+                return new Response(JSON.stringify([{ id: 2 }]), { status: 200 });
+            }
+
+            throw new Error(`Unexpected URL: ${url}`);
+        },
+    });
+
+    const pages = await client.getPages<{ id: number }[]>('repositories/42/issues?per_page=1');
+
+    expect(pages).toEqual([[{ id: 1 }], [{ id: 2 }]]);
+    expect(requestedUrls).toEqual([
+        'https://api.github.com/repositories/42/issues?per_page=1',
+        'https://api.github.com/repos/new-owner/new-repo/issues?per_page=1',
+        'https://api.github.com/repos/new-owner/new-repo/issues?per_page=1&page=2',
+    ]);
+});

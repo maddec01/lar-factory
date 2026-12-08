@@ -3,17 +3,36 @@
 // - packages/provider-cursor/src/server/apiKey.ts (`DEFAULT_CURSOR_API_ENDPOINT`, `exchangeCursorApiKey`);
 // - packages/provider-cursor/src/server/accountUsage.ts (`cursorRateModel`, JWT session exchange,
 //   5-minute session cache, GetTeams/GetMe membership lookup, paginated GetFilteredUsageEvents,
-//   KMP boundary overlap reconciliation, occurrence-indexed dedupeKey).
+//   KMP boundary overlap reconciliation, occurrence-indexed dedupeKey);
+// - packages/provider-cursor/src/server/CursorUsageAccounts.ts (read-only T3 cache reuse, local
+//   cache persistence, adaptive fetch span narrowing, failure cooldown, account deduplication).
 // Every read fails soft: auth, HTTP, timeout, network, or payload errors return an error result
 // without throwing or logging credentials.
 
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { basename, dirname, join, resolve } from 'node:path';
 
+import {
+    CURSOR_ACCOUNT_CACHE_FILE_NAME,
+    CURSOR_ACCOUNT_TTL_MS,
+    CURSOR_MIN_FETCH_SPAN_MS,
+    cursorCredentialKey,
+    cursorFetchRange,
+    cursorRateModel,
+    decodeCursorAccountCaches,
+    encodeCursorAccountCaches,
+    isCursorCacheFresh,
+    mergeCursorFetch,
+} from './cursor-cache.ts';
+import type { CursorAccountCache } from './cursor-cache.ts';
 import { createReadTrace } from './read-trace.ts';
 import type { ReadTrace } from './read-trace.ts';
 import type { SessionTranscripts } from './transcript-usage.ts';
 import { tokenCount } from './usage-record.ts';
 import type { UsageRecord } from './usage-record.ts';
+
+export { cursorRateModel };
 
 const DEFAULT_CURSOR_API_ENDPOINT = 'https://api2.cursor.sh';
 
@@ -26,15 +45,7 @@ const MAX_CACHED_SESSIONS = 16;
 const SCOPE_CONCURRENCY = 2;
 const PAGE_AHEAD_LIMIT = 6;
 const BASE64URL_SEGMENT = /^[A-Za-z0-9_-]+$/;
-
-/** Grok's xAI first-party rate entry has no bare alias. */
-export function cursorRateModel(model: string): string {
-    const base = model
-        .replace(/^cursor-/, '')
-        .replace(/(?:-thinking)?(?:-(?:none|minimal|low|medium|high|xhigh|max))?(?:-fast)?$/, '');
-
-    return base.startsWith('grok-') ? `xai/${base}` : base;
-}
+const CURSOR_ACCOUNT_READ_ERROR = 'Cursor account usage could not be read.';
 
 interface CursorAccountUsageReadResult {
     readonly accountKey: string | null;
@@ -612,11 +623,132 @@ export function createCursorUsageReader(options: CursorUsageReaderOptions = {}):
     return { readAccountUsage };
 }
 
-const CURSOR_CACHE_TTL_MS = 60_000;
-const defaultReader = createCursorUsageReader();
-const accountCache = new Map<string, { fetchedAtMs: number; bySession: Map<string, UsageRecord[]> }>();
+const ACCOUNT_CONCURRENCY = 2;
 
-function sessionTranscripts(bySession: Map<string, UsageRecord[]>): SessionTranscripts {
+export interface CursorUsageStoreOptions extends CursorUsageReaderOptions {
+    reader?: CursorUsageReader;
+}
+
+export interface CursorAccountsReadOptions {
+    nowMs: number;
+    retentionStartMs?: number;
+    stateDir?: string;
+    cacheDir?: string;
+    trace?: ReadTrace;
+}
+
+export interface CursorAccountResolution {
+    readonly accountKey: string;
+    readonly transcripts: SessionTranscripts;
+}
+
+export interface CursorUsageStore {
+    readAccounts(
+        apiKeys: readonly string[],
+        options: CursorAccountsReadOptions,
+    ): Promise<Map<string, CursorAccountResolution>>;
+}
+
+interface DiskCacheSnapshot {
+    readonly path: string;
+    readonly mtimeMs: number;
+    readonly size: number;
+    readonly caches: Map<string, CursorAccountCache>;
+}
+
+async function readDiskCache(
+    filePath: string,
+    previous: DiskCacheSnapshot | undefined,
+    trace: ReadTrace,
+): Promise<DiskCacheSnapshot | undefined> {
+    try {
+        const info = await trace.wait(stat(filePath));
+
+        if (previous?.path === filePath && previous.mtimeMs === info.mtimeMs && previous.size === info.size) {
+            return previous;
+        }
+
+        const document: unknown = JSON.parse(await trace.wait(readFile(filePath, 'utf8')));
+
+        return {
+            path: filePath,
+            mtimeMs: info.mtimeMs,
+            size: info.size,
+            caches: decodeCursorAccountCaches(document),
+        };
+    } catch {
+        return undefined;
+    }
+}
+
+async function writeFileAtomically(filePath: string, contents: string, trace: ReadTrace): Promise<void> {
+    const dir = dirname(filePath);
+    const tempPath = join(dir, `.${basename(filePath)}.${process.pid}.${randomUUID()}.tmp`);
+
+    await trace.wait(mkdir(dir, { recursive: true }));
+
+    try {
+        await trace.wait(writeFile(tempPath, contents, { encoding: 'utf8', mode: 0o600 }));
+        await trace.wait(rename(tempPath, filePath));
+    } catch (err) {
+        await rm(tempPath, { force: true }).catch(() => {});
+        throw err;
+    }
+}
+
+/**
+ * Chooses or combines the fresher/more complete cached entry between Lar Factory's cache and T3's
+ * read-only cache for the same credential key.
+ */
+function selectPreferredCache(
+    local: CursorAccountCache | undefined,
+    external: CursorAccountCache | undefined,
+    retentionStartMs: number,
+): CursorAccountCache | undefined {
+    if (!local) return external;
+
+    if (!external) return local;
+
+    if (local.accountKey !== external.accountKey) {
+        return external.fetchedAtMs > local.fetchedAtMs ? external : local;
+    }
+
+    const [fresher, older] = external.fetchedAtMs > local.fetchedAtMs ? [external, local] : [local, external];
+
+    if (fresher.sinceMs <= older.sinceMs && fresher.untilMs >= older.untilMs) return fresher;
+
+    if (fresher.sinceMs <= older.untilMs && fresher.untilMs >= older.sinceMs) {
+        return mergeCursorFetch(
+            older,
+            fresher.accountKey,
+            { sinceMs: fresher.sinceMs, untilMs: fresher.untilMs },
+            fresher.records,
+            fresher.fetchedAtMs,
+            retentionStartMs,
+        ).cache;
+    }
+
+    const fresherComplete = fresher.sinceMs <= retentionStartMs;
+    const olderComplete = older.sinceMs <= retentionStartMs;
+
+    if (olderComplete && !fresherComplete) return older;
+
+    return fresher;
+}
+
+function sessionTranscripts(records: readonly UsageRecord[]): SessionTranscripts {
+    const bySession = new Map<string, UsageRecord[]>();
+
+    for (const record of records) {
+        if (record.sessionId.length === 0) continue;
+
+        let list = bySession.get(record.sessionId);
+
+        if (!list) bySession.set(record.sessionId, (list = []));
+
+        list.push(record);
+    }
+
     return {
         files: () => [],
         records: (session) => {
@@ -628,48 +760,299 @@ function sessionTranscripts(bySession: Map<string, UsageRecord[]>): SessionTrans
 }
 
 /**
- * Fetches Cursor usage records for `apiKey` up to `nowMs` and indexes them by `conversationId` (`sessionId`).
- * Production reads (no custom `fetch`) share a 60-second in-memory cache; failed reads fail soft.
+ * Creates a Cursor usage store that reuses T3 Code's read-only cache, persists Lar Factory's own
+ * cache in the local app data folder, deduplicates accounts across API keys, and paces retries
+ * with a 60-second failure cooldown and adaptive fetch span narrowing.
  */
-export async function cursorSessions(
-    apiKey: string,
-    nowMs: number,
-    trace: ReadTrace = createReadTrace(),
-    customFetch?: typeof fetch,
-): Promise<SessionTranscripts> {
-    if (!customFetch) {
-        const cached = accountCache.get(apiKey);
+export function createCursorUsageStore(options: CursorUsageStoreOptions = {}): CursorUsageStore {
+    let activeNowMs = (options.now ?? Date.now)();
+    const reader =
+        options.reader ??
+        createCursorUsageReader({
+            ...options,
+            now: options.now ?? (() => activeNowMs),
+        });
+    const localCaches = new Map<string, CursorAccountCache>();
+    const persistedKeys = new Set<string>();
+    const failures = new Map<string, { readonly atMs: number; readonly error: string }>();
+    const fetchSpans = new Map<string, number>();
+    let localSnapshot: DiskCacheSnapshot | undefined;
+    let t3Snapshot: DiskCacheSnapshot | undefined;
+    let persistQueue: Promise<void> = Promise.resolve();
 
-        if (cached && nowMs >= cached.fetchedAtMs && nowMs - cached.fetchedAtMs < CURSOR_CACHE_TTL_MS) {
-            return sessionTranscripts(cached.bySession);
+    async function loadLocalCache(cachePath: string, trace: ReadTrace): Promise<void> {
+        const next = await readDiskCache(cachePath, localSnapshot, trace);
+
+        if (!next || next === localSnapshot) return;
+
+        localSnapshot = next;
+
+        for (const [key, cache] of next.caches) {
+            persistedKeys.add(key);
+
+            const existing = localCaches.get(key);
+            const preferred = selectPreferredCache(existing, cache, 0);
+
+            if (preferred) localCaches.set(key, preferred);
         }
     }
 
-    const reader = customFetch ? createCursorUsageReader({ fetch: customFetch, now: () => nowMs }) : defaultReader;
-    const result = await reader.readAccountUsage(apiKey, 0, Math.max(0, nowMs), trace);
-    const bySession = new Map<string, UsageRecord[]>();
+    async function persistLocalCache(cachePath: string, trace: ReadTrace): Promise<void> {
+        const write = persistQueue.then(async () => {
+            try {
+                const contents = encodeCursorAccountCaches(localCaches);
 
-    if (result.error === null) {
-        for (const record of result.records) {
-            if (record.sessionId.length === 0) continue;
+                await writeFileAtomically(cachePath, contents, trace);
 
-            let list = bySession.get(record.sessionId);
+                const info = await trace.wait(stat(cachePath)).catch(() => undefined);
 
-            if (!list) bySession.set(record.sessionId, (list = []));
+                if (info) {
+                    localSnapshot = {
+                        path: cachePath,
+                        mtimeMs: info.mtimeMs,
+                        size: info.size,
+                        caches: new Map(localCaches),
+                    };
+                }
 
-            list.push(record);
+                persistedKeys.clear();
+
+                for (const key of localCaches.keys()) persistedKeys.add(key);
+            } catch {
+                // Fail soft: keep in-memory cache and retry persistence on the next change.
+            }
+        });
+
+        persistQueue = write;
+        await write;
+    }
+
+    async function readAccounts(
+        apiKeys: readonly string[],
+        { nowMs, retentionStartMs = 0, stateDir, cacheDir, trace = createReadTrace() }: CursorAccountsReadOptions,
+    ): Promise<Map<string, CursorAccountResolution>> {
+        const uniqueApiKeys = [...new Set(apiKeys)];
+
+        if (uniqueApiKeys.length === 0) return new Map();
+
+        activeNowMs = nowMs;
+
+        const writableCachePath =
+            cacheDir && (!stateDir || resolve(cacheDir) !== resolve(stateDir))
+                ? join(cacheDir, CURSOR_ACCOUNT_CACHE_FILE_NAME)
+                : undefined;
+
+        if (writableCachePath) await loadLocalCache(writableCachePath, trace);
+
+        const t3CachePath = stateDir ? join(stateDir, CURSOR_ACCOUNT_CACHE_FILE_NAME) : undefined;
+        const t3Disk = t3CachePath ? await readDiskCache(t3CachePath, t3Snapshot, trace) : undefined;
+
+        if (t3Disk) t3Snapshot = t3Disk;
+
+        const t3Caches = t3Disk?.caches;
+        let cacheDirty = false;
+
+        interface KeyReadOutcome {
+            readonly apiKey: string;
+            readonly accountKey: string;
+            readonly status: 'ok' | 'partial';
+            readonly fetchedAtMs: number;
+            readonly records: readonly UsageRecord[];
         }
 
-        if (!customFetch) {
-            if (accountCache.size >= MAX_CACHED_SESSIONS) {
-                const oldest = accountCache.keys().next().value;
+        const readOne = async (apiKey: string): Promise<KeyReadOutcome | null> => {
+            const credentialKey = cursorCredentialKey(apiKey);
+            let base = selectPreferredCache(
+                localCaches.get(credentialKey),
+                t3Caches?.get(credentialKey),
+                retentionStartMs,
+            );
 
-                if (oldest !== undefined) accountCache.delete(oldest);
+            if (base !== undefined && isCursorCacheFresh(base, nowMs, retentionStartMs)) {
+                return {
+                    apiKey,
+                    accountKey: base.accountKey,
+                    status: 'ok',
+                    fetchedAtMs: base.fetchedAtMs,
+                    records: base.records,
+                };
             }
 
-            accountCache.set(apiKey, { fetchedAtMs: nowMs, bySession });
+            const recentFailure = failures.get(credentialKey);
+
+            if (recentFailure !== undefined && nowMs - recentFailure.atMs < CURSOR_ACCOUNT_TTL_MS) {
+                return base === undefined
+                    ? null
+                    : {
+                          apiKey,
+                          accountKey: base.accountKey,
+                          status: 'partial',
+                          fetchedAtMs: base.fetchedAtMs,
+                          records: base.records,
+                      };
+            }
+
+            let checkedAccount = false;
+            let span = fetchSpans.get(credentialKey) ?? Number.POSITIVE_INFINITY;
+            let widening = true;
+            let widened = false;
+
+            for (;;) {
+                const range = cursorFetchRange(base, retentionStartMs, Math.max(retentionStartMs, nowMs), span);
+                const result = await reader.readAccountUsage(apiKey, range.sinceMs, range.untilMs, trace);
+
+                if (
+                    !checkedAccount &&
+                    base !== undefined &&
+                    result.accountKey !== null &&
+                    result.accountKey !== base.accountKey
+                ) {
+                    base = undefined;
+                    localCaches.delete(credentialKey);
+                    cacheDirty = true;
+                    checkedAccount = true;
+                    continue;
+                }
+
+                checkedAccount = true;
+
+                if (result.missing || result.error !== null || result.accountKey === null) {
+                    span = Math.max(CURSOR_MIN_FETCH_SPAN_MS, Math.floor((range.untilMs - range.sinceMs) / 2));
+                    fetchSpans.set(credentialKey, span);
+
+                    if (widened) {
+                        widened = false;
+                        widening = false;
+                        continue;
+                    }
+
+                    failures.set(credentialKey, {
+                        atMs: nowMs,
+                        error: result.error ?? CURSOR_ACCOUNT_READ_ERROR,
+                    });
+
+                    return base === undefined
+                        ? null
+                        : {
+                              apiKey,
+                              accountKey: base.accountKey,
+                              status: 'partial',
+                              fetchedAtMs: base.fetchedAtMs,
+                              records: base.records,
+                          };
+                }
+
+                const merged = mergeCursorFetch(
+                    base,
+                    result.accountKey,
+                    range,
+                    result.records,
+                    nowMs,
+                    retentionStartMs,
+                );
+
+                base = merged.cache;
+                localCaches.set(credentialKey, merged.cache);
+                failures.delete(credentialKey);
+
+                if (merged.changed || !persistedKeys.has(credentialKey)) cacheDirty = true;
+
+                if (merged.cache.sinceMs <= retentionStartMs && merged.cache.untilMs >= nowMs) break;
+
+                widened = widening && Number.isFinite(span);
+
+                if (widened) {
+                    span *= 2;
+                    fetchSpans.set(credentialKey, span);
+                }
+            }
+
+            fetchSpans.delete(credentialKey);
+
+            return {
+                apiKey,
+                accountKey: base.accountKey,
+                status: 'ok',
+                fetchedAtMs: base.fetchedAtMs,
+                records: base.records,
+            };
+        };
+
+        const outcomes: (KeyReadOutcome | null)[] = Array.from({ length: uniqueApiKeys.length }, () => null);
+        const queue = uniqueApiKeys.entries();
+        const worker = async (): Promise<void> => {
+            for (const [index, apiKey] of queue) {
+                outcomes[index] = await readOne(apiKey);
+            }
+        };
+
+        await Promise.all(Array.from({ length: Math.min(ACCOUNT_CONCURRENCY, uniqueApiKeys.length) }, worker));
+
+        if (cacheDirty && writableCachePath) await persistLocalCache(writableCachePath, trace);
+
+        // Deduplicate accounts across multiple API keys: prefer a fresh/ok read over a stale/cached one.
+        const bestByAccount = new Map<string, KeyReadOutcome>();
+
+        for (const outcome of outcomes) {
+            if (outcome === null) continue;
+
+            const kept = bestByAccount.get(outcome.accountKey);
+            const rank = (entry: KeyReadOutcome) => (entry.status === 'ok' ? 1 : 0);
+
+            if (
+                kept === undefined ||
+                rank(outcome) > rank(kept) ||
+                (rank(outcome) === rank(kept) && outcome.fetchedAtMs > kept.fetchedAtMs)
+            ) {
+                bestByAccount.set(outcome.accountKey, outcome);
+            }
         }
+
+        const transcriptsByAccount = new Map<string, SessionTranscripts>();
+
+        for (const [accountKey, winner] of bestByAccount) {
+            transcriptsByAccount.set(accountKey, sessionTranscripts(winner.records));
+        }
+
+        const resolved = new Map<string, CursorAccountResolution>();
+
+        for (const outcome of outcomes) {
+            if (outcome === null) continue;
+
+            const transcripts = transcriptsByAccount.get(outcome.accountKey);
+
+            if (transcripts) resolved.set(outcome.apiKey, { accountKey: outcome.accountKey, transcripts });
+        }
+
+        return resolved;
     }
 
-    return sessionTranscripts(bySession);
+    return { readAccounts };
+}
+
+const defaultStore = createCursorUsageStore();
+const customStores = new WeakMap<typeof fetch, CursorUsageStore>();
+
+function storeFor(customFetch?: typeof fetch): CursorUsageStore {
+    if (!customFetch) return defaultStore;
+
+    let store = customStores.get(customFetch);
+
+    if (!store) {
+        store = createCursorUsageStore({ fetch: customFetch });
+        customStores.set(customFetch, store);
+    }
+
+    return store;
+}
+
+/**
+ * Resolves Cursor usage transcripts for `apiKeys`, reusing T3's read-only cache, persisting Lar
+ * Factory's local cache under `cacheDir`, deduplicating accounts across keys, and pacing retries.
+ */
+export async function cursorAccountSessions(
+    apiKeys: readonly string[],
+    options: CursorAccountsReadOptions & { customFetch?: typeof fetch },
+): Promise<Map<string, CursorAccountResolution>> {
+    return storeFor(options.customFetch).readAccounts(apiKeys, options);
 }

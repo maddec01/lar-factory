@@ -1,8 +1,22 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'vite-plus/test';
 
-import { createCursorUsageReader, cursorRateModel } from './cursor-usage.ts';
+import {
+    CURSOR_ACCOUNT_CACHE_FILE_NAME,
+    CURSOR_ACCOUNT_TTL_MS,
+    CURSOR_MIN_FETCH_SPAN_MS,
+    REFETCH_OVERLAP_MS,
+    cursorCredentialKey,
+    decodeCursorAccountCaches,
+    encodeCursorAccountCaches,
+} from './cursor-cache.ts';
+import { createCursorUsageReader, createCursorUsageStore, cursorRateModel } from './cursor-usage.ts';
+import type { CursorUsageReader } from './cursor-usage.ts';
+import type { UsageRecord } from './usage-record.ts';
 
 function fakeJwt(payload: Record<string, unknown>): string {
     const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
@@ -222,4 +236,330 @@ test('createCursorUsageReader invalidates cached session on 401/403 and fails so
         assert.ok(res.error !== null);
         assert.ok(!res.error.includes('secret-key-never-logged'));
     }
+});
+
+function cursorRecord(
+    overrides: Partial<UsageRecord> & { timestampMs: number; sessionId: string; dedupeKey: string },
+): UsageRecord {
+    return {
+        provider: 'cursor',
+        model: 'cursor-claude-sonnet-4-5-high',
+        rateModel: 'claude-sonnet-4-5',
+        totals: {
+            uncachedInputTokens: 1_000,
+            cachedInputTokens: 0,
+            cacheCreationTokens: 0,
+            outputTokens: 200,
+            reasoningTokens: 0,
+        },
+        reportedCostUsd: 0.1,
+        speed: 'standard',
+        ...overrides,
+    };
+}
+
+function makeTempDir(t: { onTestFinished: (fn: () => void) => void }, prefix: string): string {
+    const dir = mkdtempSync(join(tmpdir(), prefix));
+
+    t.onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+
+    return dir;
+}
+
+test('createCursorUsageStore reuses fresh T3 cache read-only without HTTP calls or modifying T3 stateDir', async (t) => {
+    const stateDir = makeTempDir(t, 'lar-t3-state-');
+    const cacheDir = makeTempDir(t, 'lar-local-cache-');
+    const now = Date.parse('2026-10-20T12:00:00Z');
+    const apiKey = 't3-cached-cursor-key';
+    const credKey = cursorCredentialKey(apiKey);
+    const cachedRecord = cursorRecord({
+        timestampMs: now - 5_000,
+        sessionId: 'conv-t3',
+        dedupeKey: 'cursor-account:acct-1:k1:0',
+    });
+    const t3CachePath = join(stateDir, CURSOR_ACCOUNT_CACHE_FILE_NAME);
+    const t3CacheContent = encodeCursorAccountCaches(
+        new Map([
+            [
+                credKey,
+                {
+                    accountKey: 'acct-1',
+                    sinceMs: 0,
+                    untilMs: now - 10_000,
+                    fetchedAtMs: now - 10_000,
+                    records: [cachedRecord],
+                },
+            ],
+        ]),
+    );
+
+    writeFileSync(t3CachePath, t3CacheContent);
+
+    let remoteCalls = 0;
+    const reader: CursorUsageReader = {
+        async readAccountUsage() {
+            remoteCalls++;
+
+            return { accountKey: 'acct-1', records: [], missing: false, error: null };
+        },
+    };
+    const store = createCursorUsageStore({ reader });
+    const resolved = await store.readAccounts([apiKey], { nowMs: now, stateDir, cacheDir });
+
+    assert.equal(remoteCalls, 0);
+    assert.equal(resolved.get(apiKey)?.accountKey, 'acct-1');
+    assert.deepEqual(resolved.get(apiKey)?.transcripts.records('conv-t3', { parsed: 0, records: new Map() }), [
+        [cachedRecord],
+    ]);
+    assert.deepEqual(readdirSync(stateDir), [CURSOR_ACCOUNT_CACHE_FILE_NAME]);
+    assert.equal(readFileSync(t3CachePath, 'utf8'), t3CacheContent);
+    assert.deepEqual(readdirSync(cacheDir), [], 'no local write needed when T3 cache is fresh');
+});
+
+test('createCursorUsageStore fetches stale/missing caches, merges overlap windows, and persists keyed by api-key:<sha256>', async (t) => {
+    const stateDir = makeTempDir(t, 'lar-t3-stale-');
+    const cacheDir = makeTempDir(t, 'lar-local-persist-');
+    const now = Date.parse('2026-10-20T12:00:00Z');
+    const apiKey = 'secret-live-cursor-key';
+    const credKey = cursorCredentialKey(apiKey);
+    const oldRecord = cursorRecord({
+        timestampMs: now - 3 * REFETCH_OVERLAP_MS,
+        sessionId: 'conv-old',
+        dedupeKey: 'cursor-account:acct-2:old:0',
+    });
+    const overlapOld = cursorRecord({
+        timestampMs: now - 200_000,
+        sessionId: 'conv-overlap',
+        dedupeKey: 'cursor-account:acct-2:overlap-stale:0',
+        reportedCostUsd: 0.02,
+    });
+    const overlapFresh = cursorRecord({
+        timestampMs: now - 200_000,
+        sessionId: 'conv-overlap',
+        dedupeKey: 'cursor-account:acct-2:overlap-final:0',
+        reportedCostUsd: 0.08,
+    });
+    const newRecord = cursorRecord({
+        timestampMs: now - 5_000,
+        sessionId: 'conv-new',
+        dedupeKey: 'cursor-account:acct-2:new:0',
+    });
+
+    // Seed stale T3 cache (older than 60s TTL).
+    const t3CachePath = join(stateDir, CURSOR_ACCOUNT_CACHE_FILE_NAME);
+    const staleUntil = now - 120_000;
+    const staleT3Content = encodeCursorAccountCaches(
+        new Map([
+            [
+                credKey,
+                {
+                    accountKey: 'acct-2',
+                    sinceMs: 0,
+                    untilMs: staleUntil,
+                    fetchedAtMs: staleUntil,
+                    records: [oldRecord, overlapOld],
+                },
+            ],
+        ]),
+    );
+
+    writeFileSync(t3CachePath, staleT3Content);
+
+    const ranges: { sinceMs: number; endDate: number }[] = [];
+    const reader: CursorUsageReader = {
+        async readAccountUsage(_key, sinceMs, endDate) {
+            ranges.push({ sinceMs, endDate });
+
+            return {
+                accountKey: 'acct-2',
+                records: [overlapFresh, newRecord],
+                missing: false,
+                error: null,
+            };
+        },
+    };
+    const store = createCursorUsageStore({ reader });
+    const resolved = await store.readAccounts([apiKey], { nowMs: now, stateDir, cacheDir });
+
+    assert.deepEqual(ranges, [{ sinceMs: staleUntil - REFETCH_OVERLAP_MS, endDate: now }]);
+    assert.equal(readFileSync(t3CachePath, 'utf8'), staleT3Content, 'T3 stateDir left untouched');
+
+    const localCachePath = join(cacheDir, CURSOR_ACCOUNT_CACHE_FILE_NAME);
+    const rawPersisted = readFileSync(localCachePath, 'utf8');
+
+    assert.ok(!rawPersisted.includes(apiKey), 'raw API key never persisted');
+    assert.ok(rawPersisted.includes(credKey));
+
+    const persisted = decodeCursorAccountCaches(JSON.parse(rawPersisted)).get(credKey);
+
+    assert.deepEqual(
+        persisted?.records.map((r) => r.dedupeKey),
+        [oldRecord.dedupeKey, overlapFresh.dedupeKey, newRecord.dedupeKey],
+    );
+    assert.equal(resolved.get(apiKey)?.accountKey, 'acct-2');
+
+    // A fresh store instance reloads Lar Factory's persisted cache without remote calls.
+    let restartCalls = 0;
+    const restarted = createCursorUsageStore({
+        reader: {
+            async readAccountUsage() {
+                restartCalls++;
+
+                return { accountKey: 'acct-2', records: [], missing: false, error: null };
+            },
+        },
+    });
+    const afterRestart = await restarted.readAccounts([apiKey], {
+        nowMs: now + 10_000,
+        stateDir,
+        cacheDir,
+    });
+
+    assert.equal(restartCalls, 0);
+    assert.deepEqual(afterRestart.get(apiKey)?.transcripts.records('conv-new', { parsed: 0, records: new Map() }), [
+        [newRecord],
+    ]);
+});
+
+test('createCursorUsageStore paces failed fetches with 60s cooldown, narrows span, and returns stale cached records', async (t) => {
+    const cacheDir = makeTempDir(t, 'lar-cooldown-cache-');
+    const now = Date.parse('2026-10-20T12:00:00Z');
+    const retentionStartMs = now - 10 * 60_000;
+    const apiKey = 'flaky-cursor-key';
+    const cachedRecord = cursorRecord({
+        timestampMs: now - 3 * 60_000,
+        sessionId: 'conv-cached',
+        dedupeKey: 'cursor-account:acct-3:cached:0',
+    });
+
+    // Pre-populate stale local cache.
+    writeFileSync(
+        join(cacheDir, CURSOR_ACCOUNT_CACHE_FILE_NAME),
+        encodeCursorAccountCaches(
+            new Map([
+                [
+                    cursorCredentialKey(apiKey),
+                    {
+                        accountKey: 'acct-3',
+                        sinceMs: retentionStartMs,
+                        untilMs: now - 2 * 60_000,
+                        fetchedAtMs: now - 2 * 60_000,
+                        records: [cachedRecord],
+                    },
+                ],
+            ]),
+        ),
+    );
+
+    const attempts: { sinceMs: number; endDate: number }[] = [];
+    const store = createCursorUsageStore({
+        reader: {
+            async readAccountUsage(_key, sinceMs, endDate) {
+                attempts.push({ sinceMs, endDate });
+
+                return { accountKey: null, records: [], missing: false, error: 'rate limited' };
+            },
+        },
+    });
+
+    // First attempt fails -> returns previously cached record and enters 60s cooldown.
+    const first = await store.readAccounts([apiKey], { nowMs: now, retentionStartMs, cacheDir });
+
+    assert.equal(attempts.length, 1);
+    assert.deepEqual(first.get(apiKey)?.transcripts.records('conv-cached', { parsed: 0, records: new Map() }), [
+        [cachedRecord],
+    ]);
+
+    // Immediate retry within 60s cooldown makes zero remote calls and still returns cached records.
+    const duringCooldown = await store.readAccounts([apiKey], {
+        nowMs: now + CURSOR_ACCOUNT_TTL_MS - 1,
+        retentionStartMs,
+        cacheDir,
+    });
+
+    assert.equal(attempts.length, 1);
+    assert.deepEqual(
+        duringCooldown.get(apiKey)?.transcripts.records('conv-cached', { parsed: 0, records: new Map() }),
+        [[cachedRecord]],
+    );
+
+    // Retry after cooldown expires uses a narrowed span (>= CURSOR_MIN_FETCH_SPAN_MS).
+    const firstSpan = attempts[0]!.endDate - attempts[0]!.sinceMs;
+
+    await store.readAccounts([apiKey], {
+        nowMs: now + CURSOR_ACCOUNT_TTL_MS,
+        retentionStartMs,
+        cacheDir,
+    });
+    assert.equal(attempts.length, 2);
+
+    const secondSpan = attempts[1]!.endDate - attempts[1]!.sinceMs;
+
+    assert.ok(secondSpan >= CURSOR_MIN_FETCH_SPAN_MS);
+    assert.ok(secondSpan < firstSpan, `expected narrowed span ${secondSpan} < ${firstSpan}`);
+});
+
+test('createCursorUsageStore deduplicates multiple API keys for the same account, preferring fresh reads over stale cached ones', async (t) => {
+    const cacheDir = makeTempDir(t, 'lar-dedupe-cache-');
+    const now = Date.parse('2026-10-20T12:00:00Z');
+    const staleRecord = cursorRecord({
+        timestampMs: now - 120_000,
+        sessionId: 'conv-shared',
+        dedupeKey: 'cursor-account:same-acct:stale:0',
+        reportedCostUsd: 0.01,
+    });
+    const freshRecord = cursorRecord({
+        timestampMs: now - 120_000,
+        sessionId: 'conv-shared',
+        dedupeKey: 'cursor-account:same-acct:fresh:0',
+        reportedCostUsd: 0.09,
+    });
+
+    // key-stale has an older cached copy; key-fresh will fetch fresh records for the same accountKey.
+    writeFileSync(
+        join(cacheDir, CURSOR_ACCOUNT_CACHE_FILE_NAME),
+        encodeCursorAccountCaches(
+            new Map([
+                [
+                    cursorCredentialKey('key-stale'),
+                    {
+                        accountKey: 'same-acct',
+                        sinceMs: 0,
+                        untilMs: now - 120_000,
+                        fetchedAtMs: now - 120_000,
+                        records: [staleRecord],
+                    },
+                ],
+            ]),
+        ),
+    );
+
+    const store = createCursorUsageStore({
+        reader: {
+            async readAccountUsage(apiKey) {
+                if (apiKey === 'key-stale') {
+                    return { accountKey: null, records: [], missing: false, error: 'temporary failure' };
+                }
+
+                return {
+                    accountKey: 'same-acct',
+                    records: [freshRecord],
+                    missing: false,
+                    error: null,
+                };
+            },
+        },
+    });
+    const resolved = await store.readAccounts(['key-stale', 'key-fresh'], { nowMs: now, cacheDir });
+
+    assert.equal(resolved.get('key-stale')?.accountKey, 'same-acct');
+    assert.equal(resolved.get('key-fresh')?.accountKey, 'same-acct');
+    assert.equal(
+        resolved.get('key-stale')?.transcripts,
+        resolved.get('key-fresh')?.transcripts,
+        'both keys share the winning fresh account transcripts',
+    );
+    assert.deepEqual(resolved.get('key-stale')?.transcripts.records('conv-shared', { parsed: 0, records: new Map() }), [
+        [freshRecord],
+    ]);
 });

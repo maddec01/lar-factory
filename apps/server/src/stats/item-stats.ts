@@ -18,7 +18,7 @@ import type { T3Settings, TranscriptDriver } from '../t3/t3-settings.ts';
 import { agentTime } from './agent-time.ts';
 import { antigravityRateModel, antigravitySessions } from './antigravity-usage.ts';
 import { codexServiceTier } from './codex-usage.ts';
-import { cursorRateModel, cursorSessions } from './cursor-usage.ts';
+import { cursorAccountSessions, cursorRateModel } from './cursor-usage.ts';
 import { openCodeSessions } from './opencode-usage.ts';
 import { grokSessions, museSessions, piRateModel, piSessions } from './provider-usage.ts';
 import { createReadTrace } from './read-trace.ts';
@@ -60,6 +60,8 @@ export interface StatsSources {
     settings: string;
     rates: string;
     home: string;
+    /** Local app data folder for Lar Factory's own Cursor usage cache (never T3's stateDir). */
+    cursorCacheDir?: string;
     /** Optional fetch override for Cursor remote usage requests (used in tests). */
     cursorFetch?: typeof fetch;
 }
@@ -237,39 +239,50 @@ async function sessionsToRead(
     sessions: readonly ThreadSession[],
     now: number,
     trace: ReadTrace,
+    cursorCacheDir?: string,
     cursorFetch?: typeof fetch,
 ): Promise<{ thread: string; session: string; transcripts: SessionTranscripts }[]> {
     const discovered = new Map<string, SessionTranscripts>();
     const cursorKeys = new Map<string, string | undefined>();
+    const cursorApiKeys: string[] = [];
+
+    for (const { driver, instance } of sessions) {
+        if (driver !== 'cursor' || cursorKeys.has(instance)) continue;
+
+        const apiKey =
+            settings.cursorInstances.get(instance)?.apiKey ?? readStoredCursorApiKey(settings.stateDir, instance, now);
+
+        cursorKeys.set(instance, apiKey);
+
+        if (apiKey) cursorApiKeys.push(apiKey);
+    }
+
+    const cursorAccounts =
+        cursorApiKeys.length > 0
+            ? await cursorAccountSessions(cursorApiKeys, {
+                  nowMs: now,
+                  stateDir: settings.stateDir,
+                  cacheDir: cursorCacheDir,
+                  trace,
+                  customFetch: cursorFetch,
+              })
+            : new Map();
     const read = new Set<string>();
     const found = [];
 
     for (const { thread, driver, instance, session } of sessions) {
         if (driver === 'cursor') {
-            let apiKey: string | undefined;
+            const apiKey = cursorKeys.get(instance);
+            const resolved = apiKey ? cursorAccounts.get(apiKey) : undefined;
 
-            if (cursorKeys.has(instance)) {
-                apiKey = cursorKeys.get(instance);
-            } else {
-                apiKey =
-                    settings.cursorInstances.get(instance)?.apiKey ??
-                    readStoredCursorApiKey(settings.stateDir, instance, now);
-                cursorKeys.set(instance, apiKey);
-            }
+            if (!resolved) continue;
 
-            if (!apiKey) continue;
-
-            const at = `cursor\0${apiKey}`;
+            const at = `cursor\0${resolved.accountKey}`;
 
             if (read.has(`${at}\0${session}`)) continue;
 
             read.add(`${at}\0${session}`);
-
-            let transcripts = discovered.get(at);
-
-            if (!transcripts) discovered.set(at, (transcripts = await cursorSessions(apiKey, now, trace, cursorFetch)));
-
-            found.push({ thread, session, transcripts });
+            found.push({ thread, session, transcripts: resolved.transcripts });
             continue;
         }
 
@@ -387,7 +400,7 @@ export async function itemStats(
 
     const settings = readT3Settings(sources.settings, sources.home);
     const pricing = await loadPricing(sources.rates, settings, trace);
-    const found = await sessionsToRead(settings, sessions, now, trace, sources.cursorFetch);
+    const found = await sessionsToRead(settings, sessions, now, trace, sources.cursorCacheDir, sources.cursorFetch);
 
     trace.step('warm');
 

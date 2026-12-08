@@ -9,7 +9,13 @@ import {
 } from '@lar-factory/shared';
 import type { BoardData, FactoryThreadContext, Item, RawItem } from '@lar-factory/shared';
 import { boardDataDir, DATA_DIR_ENV } from '@lar-factory/shared/data-dir';
-import { openWorkRecords, readAutoBuild, workRecordsPath, type WorkRecords } from '@lar-factory/work-records';
+import {
+    openWorkRecords,
+    readAutoBuild,
+    WorkRecordError,
+    workRecordsPath,
+    type WorkRecords,
+} from '@lar-factory/work-records';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, watch, writeFileSync } from 'node:fs';
@@ -183,6 +189,17 @@ export async function larWork(dataDir: string, ...args: string[]): Promise<{ wor
 
 /** A repository no test board onboards, so the decisions blocking its work stay off the board. */
 const OFF_BOARD = 'acme/docs';
+
+/** Retries one record write when the running board advances the record's revision between read and write. */
+export function retryStale<T>(write: () => T): T {
+    for (let attempt = 0; ; attempt++) {
+        try {
+            return write();
+        } catch (error) {
+            if (!(error instanceof WorkRecordError) || error.code !== 'stale-revision' || attempt >= 4) throw error;
+        }
+    }
+}
 
 /** Runs `change` on the board's work records, then waits until the board shows `item` as `shown` says. */
 export async function changeRecords(

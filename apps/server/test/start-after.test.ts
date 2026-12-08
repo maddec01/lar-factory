@@ -11,6 +11,7 @@ import {
     SAMPLE_MODELS,
     changeRecords,
     recordBlockers,
+    retryStale,
     settleDecisions,
     startableEnv,
     startBoard,
@@ -209,18 +210,21 @@ test('Shape authorizes follow-on decisions on the concept model, including block
     await changeRecords(
         board,
         (records) => {
-            records.update(parent, records.read(parent).revision, { kind: 'concept' });
+            retryStale(() => records.update(parent, records.read(parent).revision, { kind: 'concept' }));
 
             const part = (method: 'grill' | 'task' | 'research', blockerIds: string[] = []) =>
-                records.createPart({
-                    parentId: parent,
-                    parentRevision: records.read(parent).revision,
-                    title: `${method} decision`,
-                    repository: 'maddec01/lar-factory',
-                    kind: 'decision',
-                    body: `Method: ${method}\nChoose the contract.`,
-                    blockerIds,
-                }).workId;
+                retryStale(
+                    () =>
+                        records.createPart({
+                            parentId: parent,
+                            parentRevision: records.read(parent).revision,
+                            title: `${method} decision`,
+                            repository: 'maddec01/lar-factory',
+                            kind: 'decision',
+                            body: `Method: ${method}\nChoose the contract.`,
+                            blockerIds,
+                        }).workId,
+                );
 
             first = part('grill');
             second = part('task', [first]);
@@ -240,9 +244,13 @@ test('Shape authorizes follow-on decisions on the concept model, including block
     await changeRecords(
         board,
         (records) => {
-            records.setBody(first, records.read(first).revision, 'answer', 'Use the chosen contract.');
-            records.setBody(first, records.read(first).revision, 'domain-drafts', 'none');
-            records.setBody(parent, records.read(parent).revision, 'map', '## Destination\nSettled contract.');
+            retryStale(() =>
+                records.setBody(first, records.read(first).revision, 'answer', 'Use the chosen contract.'),
+            );
+            retryStale(() => records.setBody(first, records.read(first).revision, 'domain-drafts', 'none'));
+            retryStale(() =>
+                records.setBody(parent, records.read(parent).revision, 'map', '## Destination\nSettled contract.'),
+            );
         },
         second,
         (item) => item.blockers.every((blocker) => blocker.state === 'closed'),

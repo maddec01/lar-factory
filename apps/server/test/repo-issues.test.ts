@@ -181,11 +181,14 @@ test('repeated idle change checks reuse the in-process HTTP client and start no 
         { repositories: [APPLE], repoIssues: { [APPLE]: [appleIssue(8)] }, localSetups },
         false,
         true,
-        { FAST_REFRESH_TICKS: '1' },
+        { BOARD_READ_MS: '60000', BOARD_PROBE_MS: '50', FAST_REFRESH_MS: '50' },
     );
 
     await until(board, (d) => d.fetchedAt !== null);
-    await board.untilCalled((args) => args[0] === 'tick', 4);
+    await board.untilHttpCalled(
+        (entry) => entry[0] === 'http-get' && !!entry[1]?.includes(`/repos/${APPLE}/issues?`),
+        2,
+    );
 
     const calls = await board.calls();
 
@@ -194,8 +197,9 @@ test('repeated idle change checks reuse the in-process HTTP client and start no 
         [],
         'conditional reads must not spawn gh api -i',
     );
-    assert.ok(
-        calls.filter((args) => args[0] === 'auth' && args[1] === 'token').length <= 1,
-        'gh auth token runs at most once across idle polls',
+    assert.deepEqual(
+        calls.filter((args) => args[0] === 'auth' && args[1] === 'token'),
+        [['auth', 'token', '--hostname', 'github.com']],
+        'gh auth token --hostname github.com runs exactly once across idle polls',
     );
 });

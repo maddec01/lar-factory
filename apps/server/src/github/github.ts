@@ -16,7 +16,7 @@ import {
 // Reads repository issues and linked PRs through the local `gh` CLI (`gh api graphql`).
 import type { Item, LinkedPr, PickedTicket, RawItem, RawLinkedPr, Searched, TicketMatch } from '@lar-factory/shared';
 import { createGitHubHttpClient, type GitHubHttpClient, type Tagged } from '@lar-factory/work-records/github-http';
-import { structureProvider } from '@lar-factory/work-records/tracker-sync';
+import { clearGithubCommentCache, structureProvider } from '@lar-factory/work-records/tracker-sync';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -25,7 +25,7 @@ import { AccessLost, NotFound, type TicketObservation } from '../items/item-sour
 import { loopTrace } from '../startup/loop-trace.ts';
 import { createCooldown, type Cooldown } from '../tools/cooldown.ts';
 import { runTool } from '../tools/run-tool.ts';
-import { missingTool, toolCommand } from '../tools/tools.ts';
+import { missingTool, onGhAuthChange, toolCommand } from '../tools/tools.ts';
 
 const PAGE_SIZE = 100;
 const MAX_PAGES = 20;
@@ -324,13 +324,13 @@ const CLOCK_SKEW_MS = 30_000;
 /** Whether something updated at `at`, as GitHub dates it, changed since `since`, in ms since the epoch. */
 export const changedSince = (at: string, since: number) => Date.parse(at) >= since - CLOCK_SKEW_MS;
 
-/** Reads the local `gh` token once through the server's resolved `gh` binary; never includes stdout in errors. */
+/** Reads the local `gh` token once for github.com through the server's resolved `gh` binary; never includes stdout in errors. */
 async function readServerGhToken(): Promise<string> {
     const command = toolCommand('gh');
 
     if (!command) throw new Error(`${missingTool('gh')}. Install it with \`brew install gh\` or set GH_PATH.`);
 
-    const result = await runTool(command.file, ['auth', 'token'], {
+    const result = await runTool(command.file, ['auth', 'token', '--hostname', 'github.com'], {
         env: command.env,
         timeout: 10_000,
     });
@@ -351,10 +351,52 @@ async function readServerGhToken(): Promise<string> {
 }
 
 /** Shared in-process HTTP client for conditional GitHub REST reads; reuses one cached token in memory. */
-const githubHttpClient = createGitHubHttpClient({
+const rawGitHubHttpClient = createGitHubHttpClient({
     readGhToken: readServerGhToken,
     parseJson: (text) => loopTrace.span('gh parse', () => JSON.parse(text)),
 });
+
+/** Wraps a GitHub HTTP client with rate-limit cooldown checks and updates. */
+export function withCooldown(
+    client: Pick<GitHubHttpClient, 'getIfChanged'>,
+    cooldown: Cooldown = ghCooldown,
+): Pick<GitHubHttpClient, 'getIfChanged'> {
+    return {
+        async getIfChanged<T>(path: string, etag?: string): Promise<Tagged<T> | null> {
+            cooldown.check();
+
+            try {
+                const answer = await client.getIfChanged<T>(path, etag);
+
+                cooldown.succeeded();
+
+                return answer;
+            } catch (err) {
+                await cooldown.failed(message(err));
+
+                throw err;
+            }
+        },
+    };
+}
+
+const boardGitHubHttpClient = withCooldown(rawGitHubHttpClient, ghCooldown);
+
+let authGeneration = 0;
+
+/** Monotonic generation incremented when local `gh` auth logs out or switches accounts. */
+export function githubAuthGeneration(): number {
+    return authGeneration;
+}
+
+/** Clears cached GitHub HTTP credentials and comment-page ETags after local auth changes. */
+export function invalidateGitHubAuthCache(): void {
+    authGeneration++;
+    rawGitHubHttpClient.clearCache();
+    clearGithubCommentCache();
+}
+
+onGhAuthChange(invalidateGitHubAuthCache);
 
 export type { GitHubHttpClient, Tagged };
 
@@ -365,22 +407,10 @@ export type { GitHubHttpClient, Tagged };
 export async function getIfChanged<T>(
     path: string,
     etag: string | undefined,
-    client: Pick<GitHubHttpClient, 'getIfChanged'> = githubHttpClient,
+    client: Pick<GitHubHttpClient, 'getIfChanged'> = rawGitHubHttpClient,
     cooldown: Cooldown = ghCooldown,
 ): Promise<Tagged<T> | null> {
-    cooldown.check();
-
-    try {
-        const answer = await client.getIfChanged<T>(path, etag);
-
-        cooldown.succeeded();
-
-        return answer;
-    } catch (err) {
-        await cooldown.failed(message(err));
-
-        throw err;
-    }
+    return withCooldown(client, cooldown).getIfChanged<T>(path, etag);
 }
 
 /** Check list access without loading issue bodies, history or PR evidence. */
@@ -591,7 +621,7 @@ async function boardItems(raws: RawItem[], search = searchOnce()): Promise<Item[
 
             try {
                 content.body = (
-                    await structureProvider({ httpClient: githubHttpClient }).read(
+                    await structureProvider({ httpClient: boardGitHubHttpClient }).read(
                         content.repository.nameWithOwner,
                         content.number,
                     )
@@ -1008,7 +1038,7 @@ export async function readIssue(
     if (issue.state.toUpperCase() !== 'OPEN') return null;
 
     if (issue.labels.some((label) => label.name === STRUCTURE_LABEL))
-        issue.body = (await structureProvider().read(repo, number)).body;
+        issue.body = (await structureProvider({ httpClient: boardGitHubHttpClient }).read(repo, number)).body;
 
     const tracker = readTrackerStructure(issue.body ?? '');
 

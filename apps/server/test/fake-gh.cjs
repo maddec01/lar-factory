@@ -84,6 +84,13 @@ const main = async () => {
         return void process.stdout.write(`gh version ${options.ghVersion ?? '2.96.0'} (2026-09-01)\n`);
 
     if (args[0] === 'auth' && args[1] === 'token') {
+        if (args[2] !== '--hostname' || args[3] !== 'github.com') {
+            process.stderr.write('expected --hostname github.com\n');
+            process.exitCode = 1;
+
+            return;
+        }
+
         if (options.ghAuth === 'logged-out') {
             process.stderr.write('no oauth token found for github.com\n');
             process.exitCode = 1;

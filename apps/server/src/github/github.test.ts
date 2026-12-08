@@ -1,51 +1,28 @@
 import { createGitHubHttpClient } from '@lar-factory/work-records/github-http';
+import { structureProvider } from '@lar-factory/work-records/tracker-sync';
 import assert from 'node:assert/strict';
-import { test } from 'vite-plus/test';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, test, vi } from 'vite-plus/test';
 
 import { createCooldown } from '../tools/cooldown.ts';
-import { getIfChanged, repositoryAccess } from './github.ts';
+import { lookUpTools, probeGh } from '../tools/tools.ts';
+import { getIfChanged, invalidateGitHubAuthCache, repositoryAccess, withCooldown } from './github.ts';
+import { repoIssues } from './repo-issues.ts';
 
-test('a change check asks again with the last ETag, and an unchanged answer, a 304, is null', async () => {
-    const asked: { url: string; ifNoneMatch?: string }[] = [];
-    const client = createGitHubHttpClient({
-        env: { GH_TOKEN: 'test-token' },
-        fetch: async (input, init) => {
-            const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-            const headers = (init?.headers ?? {}) as Record<string, string>;
+const dirs: string[] = [];
 
-            asked.push({ url, ifNoneMatch: headers['If-None-Match'] });
-
-            if (headers['If-None-Match'] === 'W/"1"') return new Response(null, { status: 304 });
-
-            return new Response(JSON.stringify([{ number: 1 }]), {
-                status: 200,
-                headers: { etag: 'W/"1"', 'x-ratelimit-remaining': '4999' },
-            });
-        },
-    });
-
-    assert.deepEqual(await getIfChanged('repos/a/b/issues', undefined, client, createCooldown('gh')), {
-        etag: 'W/"1"',
-        body: [{ number: 1 }],
-    });
-    assert.equal(await getIfChanged('repos/a/b/issues', 'W/"1"', client, createCooldown('gh')), null);
-    assert.deepEqual(asked, [
-        { url: 'https://api.github.com/repos/a/b/issues', ifNoneMatch: undefined },
-        { url: 'https://api.github.com/repos/a/b/issues', ifNoneMatch: 'W/"1"' },
-    ]);
-
-    const notFound = createGitHubHttpClient({
-        env: { GH_TOKEN: 'test-token' },
-        fetch: async () => new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 }),
-    });
-
-    await assert.rejects(getIfChanged('repos/a/b/issues', undefined, notFound, createCooldown('gh')), /404/);
+afterEach(() => {
+    vi.unstubAllEnvs();
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-test('conditional reads report HTTP 403 and 429 rate limits to cooldown and clear backoff on 200 and 304', async () => {
+test('conditional reads report HTTP 403 header rate limits and 429 to cooldown, throttle comment pages, and clear backoff on 200 and 304', async () => {
     let nextStatus = 403;
     let nextHeaders: Record<string, string> = { 'x-ratelimit-remaining': '0' };
-    let nextBody = JSON.stringify({ message: 'API rate limit exceeded' });
+    // Neutral 403 body so rate-limit detection must come from the header.
+    let nextBody = JSON.stringify({ message: 'Forbidden' });
     let fetchCalls = 0;
     const client = createGitHubHttpClient({
         env: { GH_TOKEN: 'test-token' },
@@ -55,24 +32,40 @@ test('conditional reads report HTTP 403 and 429 rate limits to cooldown and clea
             return new Response(nextStatus === 304 ? null : nextBody, { status: nextStatus, headers: nextHeaders });
         },
     });
-    let resetAt = Date.now() + 60_000;
-    const cooldown = createCooldown('gh', async () => resetAt);
+    const cooldown = createCooldown('gh', async () => Date.now() + 60_000);
 
-    await assert.rejects(getIfChanged('repos/a/b/issues', undefined, client, cooldown), /HTTP 403/);
-    assert.ok(cooldown.until() > Date.now(), '403 rate limit starts cooldown');
-    // Blocked while cooling down without making another HTTP call.
+    await assert.rejects(getIfChanged('repos/a/b/issues', undefined, client, cooldown), /HTTP 403.*rate limit/i);
+    assert.ok(cooldown.until() > Date.now(), '403 with x-ratelimit-remaining: 0 starts cooldown');
     await assert.rejects(getIfChanged('repos/a/b/issues', undefined, client, cooldown), /gh is rate limited/);
     assert.equal(fetchCalls, 1);
 
-    // 429 also triggers cooldown; 200 and 304 clear backoff via succeeded().
-    const secondCooldown = createCooldown('gh', async () => Date.now() + 60_000);
+    // Comment-page 429 through the cooldown-wrapped client blocks subsequent polls.
+    const dir = mkdtempSync(join(tmpdir(), 'gh-comment-cooldown-'));
+
+    dirs.push(dir);
+
+    const fakeGh = join(dir, 'gh.mjs');
+
+    writeFileSync(
+        fakeGh,
+        `#!/usr/bin/env node
+process.stdout.write(JSON.stringify({number:1,title:'T',body:'',labels:[{name:'linked-work'}],comments:1,updated_at:'1'}));
+`,
+        { mode: 0o755 },
+    );
+    vi.stubEnv('GH_PATH', fakeGh);
+
+    const commentCooldown = createCooldown('gh', async () => Date.now() + 60_000);
+    const wrapped = withCooldown(client, commentCooldown);
 
     nextStatus = 429;
     nextHeaders = { 'retry-after': '60' };
     nextBody = JSON.stringify({ message: 'Too Many Requests' });
-    await assert.rejects(getIfChanged('repos/a/b/issues', undefined, client, secondCooldown), /HTTP 429/);
-    assert.ok(secondCooldown.until() > Date.now(), '429 starts cooldown');
+    await assert.rejects(structureProvider({ httpClient: wrapped }).read('a/b', 1), /HTTP 429/);
+    assert.ok(commentCooldown.until() > Date.now(), 'comment-page 429 starts cooldown');
+    await assert.rejects(getIfChanged('repos/a/b/issues', undefined, client, commentCooldown), /gh is rate limited/);
 
+    // 200 and 304 both clear backoff via succeeded().
     const cleared = createCooldown('gh');
     let succeededCount = 0;
     const spyCooldown = {
@@ -91,6 +84,68 @@ test('conditional reads report HTTP 403 and 429 rate limits to cooldown and clea
     nextHeaders = {};
     await getIfChanged('repos/a/b/issues', 'W/"2"', client, spyCooldown);
     assert.equal(succeededCount, 2);
+});
+
+test('local gh logout and account switch invalidate cached credentials and repository ETags', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gh-auth-switch-'));
+
+    dirs.push(dir);
+
+    const stateFile = join(dir, 'state.txt');
+    const fakeGh = join(dir, 'gh.mjs');
+
+    writeFileSync(stateFile, 'alice');
+    writeFileSync(
+        fakeGh,
+        `#!/usr/bin/env node
+import { readFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+const state = readFileSync(${JSON.stringify(stateFile)}, 'utf8').trim();
+if (args[0] === '--version') { process.stdout.write('gh version 2.96.0\\n'); process.exit(0); }
+if (args[0] === 'auth' && args[1] === 'status') {
+    if (state === 'logged-out') {
+        process.stderr.write('You are not logged into any GitHub hosts. To log in, run: gh auth login\\n');
+        process.exit(1);
+    }
+    process.stdout.write('github.com\\n  Logged in to github.com account ' + state + '\\n');
+    process.exit(0);
+}
+process.exit(1);
+`,
+        { mode: 0o755 },
+    );
+    await lookUpTools({ ...process.env, GH_PATH: fakeGh }, false);
+
+    const seenIfNoneMatch: (string | undefined)[] = [];
+    const client = createGitHubHttpClient({
+        env: { GH_TOKEN: 'test-token' },
+        fetch: async (_input, init) => {
+            seenIfNoneMatch.push((init?.headers as Record<string, string> | undefined)?.['If-None-Match']);
+
+            return new Response('[]', { status: 200, headers: { etag: 'W/"alice"' } });
+        },
+    });
+    const source = repoIssues('acme/ios', undefined, client);
+
+    await probeGh();
+    await source.changes!(0);
+    await source.changes!(0);
+    assert.equal(seenIfNoneMatch[1], 'W/"alice"');
+
+    // Logout clears cached ETag so the next change check sends no stale If-None-Match.
+    writeFileSync(stateFile, 'logged-out');
+    assert.equal((await probeGh()).check.result, 'logged-out');
+    await source.changes!(0);
+    assert.equal(seenIfNoneMatch[2], undefined, 'logout drops stale ETag');
+
+    // Account switch also invalidates cached ETag.
+    writeFileSync(stateFile, 'bob');
+    assert.equal((await probeGh()).check.result, 'ok');
+    await source.changes!(0);
+    assert.equal(seenIfNoneMatch[3], undefined, 'account switch drops stale ETag');
+
+    // Explicit invalidation helper clears client cache cleanly.
+    invalidateGitHubAuthCache();
 });
 
 test('repository role alone never proves token write access', async () => {

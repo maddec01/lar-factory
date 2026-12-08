@@ -1,6 +1,16 @@
-import { expect, test } from 'vite-plus/test';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, expect, test, vi } from 'vite-plus/test';
 
 import { createGitHubHttpClient } from './github-http.ts';
+
+const dirs: string[] = [];
+
+afterEach(() => {
+    vi.unstubAllEnvs();
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
 
 test('conditional GET sends GitHub headers and If-None-Match, returns JSON with ETag on 200 and null on 304 without calling gh', async () => {
     const requests: { url: string; headers: Record<string, string>; hasSignal: boolean }[] = [];
@@ -110,4 +120,82 @@ test('token caching uses GITHUB_TOKEN or runs gh auth token once, reloads once o
     } catch (error) {
         expect(String(error)).not.toContain('secret-token');
     }
+});
+
+test('security guards: pins github.com hostname with Enterprise GH_HOST, rejects malformed tokens without leaking them, and blocks off-origin redirects', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gh-http-'));
+
+    dirs.push(dir);
+
+    const fakeGh = join(dir, 'gh.mjs');
+    const seenArgsFile = join(dir, 'args.json');
+
+    writeFileSync(
+        fakeGh,
+        `#!/usr/bin/env node
+import { writeFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+writeFileSync(${JSON.stringify(seenArgsFile)}, JSON.stringify(args));
+if (args[0] === 'auth' && args[1] === 'token' && args[2] === '--hostname' && args[3] === 'github.com') {
+    process.stdout.write('github-com-token\\n');
+    process.exit(0);
+}
+process.stderr.write('unexpected host');
+process.exit(1);
+`,
+        { mode: 0o755 },
+    );
+    vi.stubEnv('GH_PATH', fakeGh);
+    vi.stubEnv('GH_HOST', 'ghe.example.com');
+    vi.stubEnv('GH_TOKEN', '');
+    vi.stubEnv('GITHUB_TOKEN', '');
+
+    const pinned = createGitHubHttpClient({
+        fetch: async (_input, init) => {
+            expect(((init?.headers ?? {}) as Record<string, string>).Authorization).toBe('Bearer github-com-token');
+
+            return new Response('[]', { status: 200 });
+        },
+    });
+
+    expect(await pinned.getIfChanged('repos/a/b/issues')).toEqual({ etag: undefined, body: [] });
+
+    // Malformed token is rejected before constructing headers and never appears in the error.
+    let malformedFetchCalls = 0;
+    const malformed = createGitHubHttpClient({
+        env: { GH_TOKEN: 'bad\r\nX-Injected: secret-cred-value' },
+        fetch: async () => {
+            malformedFetchCalls++;
+
+            return new Response('[]', { status: 200 });
+        },
+    });
+
+    try {
+        await malformed.getIfChanged('repos/a/b/issues');
+        expect.unreachable('malformed token must throw');
+    } catch (error) {
+        expect(String(error)).toContain('invalid characters');
+        expect(String(error)).not.toContain('secret-cred-value');
+    }
+
+    expect(malformedFetchCalls).toBe(0);
+
+    // Off-origin redirects are rejected before following, so only the initial request is made.
+    let redirectFetchCalls = 0;
+    const redirected = createGitHubHttpClient({
+        env: { GH_TOKEN: 'valid-token' },
+        fetch: async (_input, init) => {
+            redirectFetchCalls++;
+            expect(init?.redirect).toBe('manual');
+
+            return new Response(null, {
+                status: 302,
+                headers: { location: 'https://evil.example/steal' },
+            });
+        },
+    });
+
+    await expect(redirected.getIfChanged('repos/a/b/issues')).rejects.toThrow(/blocked off-origin redirect/);
+    expect(redirectFetchCalls).toBe(1);
 });

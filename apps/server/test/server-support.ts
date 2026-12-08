@@ -307,6 +307,7 @@ export async function startBoard(
 
     await writeFile(stateFile, JSON.stringify(options));
     await writeFile(stateFile + '.calls', '');
+    await writeFile(stateFile + '.http', '');
     await writeFile(stateFile + '.t3calls', '');
 
     // T3 settings whose built-in Claude instance has no transcripts, so tests never read real ones.
@@ -527,6 +528,31 @@ export async function startBoard(
         stop,
         update: (value: object) => writeFile(stateFile, JSON.stringify(value)),
         calls: () => readCalls(stateFile + '.calls'),
+        httpCalls: () => readCalls(stateFile + '.http'),
+        /** Waits for the requested count of matching offline GitHub HTTP calls within the test deadline. */
+        untilHttpCalled: (check: (entry: string[]) => boolean, count = 1) =>
+            new Promise<string[]>((resolve, reject) => {
+                const ready = () => {
+                    void readCalls(stateFile + '.http')
+                        .then((calls) => {
+                            const found = calls.filter(check);
+
+                            if (found.length >= count) {
+                                watcher.close();
+                                resolve(found[count - 1]!);
+                            }
+                        })
+                        .catch(failed);
+                };
+                const watcher = watch(stateFile + '.http', ready);
+                const failed = (error: Error) => {
+                    watcher.close();
+                    reject(error);
+                };
+
+                watcher.on('error', failed);
+                ready();
+            }),
         /** Waits for the requested count of matching gh calls, including those already recorded, within the test deadline. */
         untilCalled: (check: (args: string[]) => boolean, count = 1) =>
             new Promise<string[]>((resolve, reject) => {

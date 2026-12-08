@@ -185,7 +185,7 @@ test('GitHub structural commits append comments, preserve interleaved author edi
         `#!/usr/bin/env node
 import {readFileSync,writeFileSync,renameSync} from 'node:fs';
 const args=process.argv.slice(2),stateFile=${JSON.stringify(state)},state=JSON.parse(readFileSync(stateFile,'utf8'));
-if(args[0]==='auth'&&args[1]==='token'){state.tokenReads=(state.tokenReads||0)+1;const next=stateFile+'.'+process.pid;writeFileSync(next,JSON.stringify(state));renameSync(next,stateFile);process.stdout.write('fixture-token\\n');process.exit(0);}
+if(args[0]==='auth'&&args[1]==='token'&&args[2]==='--hostname'&&args[3]==='github.com'){state.tokenReads=(state.tokenReads||0)+1;const next=stateFile+'.'+process.pid;writeFileSync(next,JSON.stringify(state));renameSync(next,stateFile);process.stdout.write('fixture-token\\n');process.exit(0);}
 const path=args.find(arg=>arg.startsWith('repos/')),method=args.includes('--method')?args[args.indexOf('--method')+1]:'GET';
 const payload=args.includes('--input')?JSON.parse(readFileSync(0,'utf8')):undefined;
 const emit=value=>process.stdout.write(JSON.stringify(value)),save=()=>{const next=stateFile+'.'+process.pid;writeFileSync(next,JSON.stringify(state));renameSync(next,stateFile);};

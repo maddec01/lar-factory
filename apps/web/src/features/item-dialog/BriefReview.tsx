@@ -3,10 +3,11 @@
 
 import { briefProse } from '@lar-factory/shared';
 import { Alert, Button, Inline, MarkdownEditor, RichText, Stack, Text } from '@lar-works/design-system';
-import { memo, useEffect, useRef, type ReactNode } from 'react';
+import { memo, useLayoutEffect, useRef, type ReactNode } from 'react';
 
 import { BriefRevision } from './BriefRevision';
 import { approvalAction, type BriefReview, type ShownBriefText } from './useBriefReview';
+import { refocus } from '@/features/notices';
 import { MarkdownDiagrams } from '@/shared/diagrams/MarkdownDiagrams';
 import { BriefApprovalDetails, BriefBlock, buttonKind, EditorDock, ItemDialogNotices, SectionHeader } from '@/ui/board';
 
@@ -127,33 +128,65 @@ export function BriefChangesEditor({ review, docked }: { review: BriefReview; do
     );
 }
 
+const AFTER_BRIEF_ACTIONS = [
+    '[data-slot="modal-footer"] :is(button:not(:disabled), a[href])',
+    '[data-slot="modal-close"]',
+];
+
 /** The review's actions, the footer's last and its one filled button. */
 export function BriefActions({ review }: { review: BriefReview }) {
-    const { target, composing, ready, sending } = review;
-    const request = useRef<HTMLButtonElement>(null);
+    if (!review.composing && !review.target) return null;
+
+    return <BriefActionButtons review={review} />;
+}
+
+function BriefActionButtons({ review }: { review: BriefReview }) {
+    const { target, composing, ready, sending, busy, held } = review;
+    const secondary = useRef<HTMLButtonElement>(null);
+    const primary = useRef<HTMLButtonElement>(null);
     const wasComposing = useRef(composing);
 
-    // Cancel goes away with the editor, so the focus goes back to the button that opened it.
-    useEffect(() => {
-        if (wasComposing.current && !composing) request.current?.focus();
+    // Cancel goes away with the editor, so focus returns to Request changes when it is still shown.
+    useLayoutEffect(() => {
+        if (wasComposing.current && !composing) secondary.current?.focus();
 
         wasComposing.current = composing;
     }, [composing]);
+
+    // When approval or a change request unmounts these actions while one holds focus, move focus to a surviving dialog control.
+    useLayoutEffect(() => {
+        const current = [secondary.current, primary.current].filter((node): node is HTMLButtonElement => node !== null);
+
+        return () => {
+            const active = current.find((node) => node.contains(document.activeElement));
+
+            if (!active) return;
+
+            queueMicrotask(() => {
+                if (!active.isConnected) refocus(AFTER_BRIEF_ACTIONS);
+            });
+        };
+    });
 
     if (composing)
         return (
             <>
                 <Button
+                    ref={secondary}
                     {...buttonKind('other', { size: 'md' })}
-                    disabled={sending === 'changes'}
+                    pendingLook
+                    aria-disabled={sending === 'changes' || undefined}
                     onClick={review.cancel}
                 >
                     Cancel
                 </Button>
                 <Button
+                    ref={primary}
                     {...buttonKind('main', { size: 'md' })}
-                    disabled={!review.sendable}
-                    loading={sending === 'changes'}
+                    pendingLook
+                    disabled={!review.sendable && !held}
+                    busy={busy === 'changes'}
+                    aria-disabled={held || undefined}
                     onClick={review.requestChanges}
                 >
                     Send change request
@@ -167,18 +200,23 @@ export function BriefActions({ review }: { review: BriefReview }) {
         <>
             {!target.asIs && (
                 <Button
-                    ref={request}
+                    ref={secondary}
                     {...buttonKind('other', { size: 'md' })}
-                    disabled={!ready}
+                    pendingLook
+                    disabled={!ready && !held}
+                    aria-disabled={held || undefined}
                     onClick={review.compose}
                 >
                     Request changes
                 </Button>
             )}
             <Button
+                ref={primary}
                 {...buttonKind('main', { size: 'md' })}
-                disabled={!ready}
-                loading={sending === 'approval'}
+                pendingLook
+                disabled={!ready && !held}
+                busy={busy === 'approval'}
+                aria-disabled={held || undefined}
                 onClick={review.approve}
             >
                 {approvalAction(target)}

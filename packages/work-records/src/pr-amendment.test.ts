@@ -6,12 +6,15 @@ import { afterEach, expect, test } from 'vite-plus/test';
 
 import { completeBrief } from '../test/complete-brief.ts';
 import { gateManifest } from './gate-batch.ts';
+import { getDefaultGitHubHttpClient, setDefaultGitHubHttpClient } from './github-http.ts';
 import { approvePrAmendment, beginPrAmendment } from './pr-amendment.ts';
 import { openWorkRecords, type WorkRecords } from './work-records.ts';
 
 const opened: { records: WorkRecords; dir: string }[] = [];
+const originalHttpClient = getDefaultGitHubHttpClient();
 
 afterEach(() => {
+    setDefaultGitHubHttpClient(originalHttpClient);
     for (const { records, dir } of opened.splice(0)) {
         records.close();
         rmSync(dir, { recursive: true, force: true });
@@ -245,4 +248,36 @@ test('a producer cannot use its comment to amend unrelated work or grant an init
     f.records.setParent(unrelated, f.records.read(unrelated).revision, parent);
     await expect(beginPrAmendment(f.records, f.id, f.url, f.read, [unrelated])).rejects.toThrow('originally approved');
     expect(f.records.activePrAmendment(f.id)).toBeNull();
+});
+
+test('default PR amendment reader routes through GitHubHttpClient and propagates HTTP errors without gh api', async () => {
+    const f = await fixture(false);
+    const seenPaths: string[] = [];
+
+    setDefaultGitHubHttpClient({
+        ...originalHttpClient,
+        async get<T>(path: string) {
+            seenPaths.push(path);
+
+            return (await f.read(path)) as T;
+        },
+    });
+
+    await beginPrAmendment(f.records, f.id, f.url);
+    expect(seenPaths).toEqual([
+        'repos/example/repo/issues/comments/23',
+        'repos/example/repo/collaborators/User/permission',
+        'repos/example/repo/pulls/1',
+    ]);
+
+    setDefaultGitHubHttpClient({
+        ...originalHttpClient,
+        async get() {
+            throw new Error(
+                'GitHub API GET repos/example/repo/issues/comments/23 failed: HTTP 429: rate limit exceeded',
+            );
+        },
+    });
+
+    await expect(beginPrAmendment(f.records, f.id, f.url)).rejects.toThrow(/HTTP 429: rate limit exceeded/);
 });

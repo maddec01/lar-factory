@@ -1,17 +1,16 @@
-import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { parseArgs, promisify } from 'node:util';
+import { parseArgs } from 'node:util';
 
 import { refreshBoards } from './board-refresh.ts';
 // A remote human request may approve its exact scope correction; agent-supplied identities cannot.
 import type { GateDisplay } from './gate-display.ts';
+import { getDefaultGitHubHttpClient } from './github-http.ts';
 import type { PrAmendmentDisplay } from './linked-pr-amendment.ts';
 import { refreshSpecs, syncSpecs } from './spec-sync.ts';
 import { openWorkRecords, workRecordsPath, type WorkRecords } from './work-records.ts';
 
-const exec = promisify(execFile);
-const github = async (path: string): Promise<Record<string, unknown>> =>
-    JSON.parse((await exec('gh', ['api', path], { timeout: 30_000, maxBuffer: 2 * 1024 * 1024 })).stdout);
+const github = (path: string): Promise<Record<string, unknown>> =>
+    getDefaultGitHubHttpClient().get<Record<string, unknown>>(path);
 
 /** The display/digest still goes through the ordinary scope, fresh Doubt and gate checks. */
 async function authorizePrAmendment(records: WorkRecords, id: string, source: string, read: typeof github = github) {

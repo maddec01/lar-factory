@@ -92,14 +92,15 @@ test("a provider pass reads each record's ticket once: its Spec read also gives 
 
     while (!records.observations(board.id(12)).some((o) => o.of === 'ticket')) await sleep(20);
 
-    const reads = (await board.calls()).filter((args) =>
+    const ghReads = (await board.calls()).filter((args) =>
         args.some((arg) => arg === 'repos/maddec01/lar-factory/issues/12' || arg === '12'),
     );
-
-    assert.ok(reads.length > 0);
-    assert.deepEqual(
-        new Set(reads.map((args) => args.slice(0, 4).join(' '))),
-        new Set(['api --hostname github.com repos/maddec01/lar-factory/issues/12']),
+    const httpReads = (await board.httpCalls()).filter(
+        (entry) =>
+            entry[0] === 'http-get' && entry[1] === 'https://api.github.com/repos/maddec01/lar-factory/issues/12',
     );
+
+    assert.deepEqual(ghReads, []);
+    assert.ok(httpReads.length > 0);
     assert.equal(records.observations(board.id(12)).find((o) => o.of === 'ticket')?.state, 'open');
 });

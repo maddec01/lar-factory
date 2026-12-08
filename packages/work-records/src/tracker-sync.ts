@@ -101,20 +101,28 @@ export function clearGithubCommentCache(): void {
 
 /** Local CLI login transport, with Azure safety enforced in providerCommand before execution. */
 export function structureProvider(options?: {
-    httpClient?: Pick<GitHubHttpClient, 'getIfChanged'> & Partial<Pick<GitHubHttpClient, 'graphql'>>;
+    httpClient?: Partial<Pick<GitHubHttpClient, 'get' | 'getPages' | 'getIfChanged' | 'graphql'>>;
 }): StructureProvider {
     const defaultClient = getDefaultGitHubHttpClient();
-    const httpClient = options?.httpClient ?? defaultClient;
+    const restGet = <T>(path: string): Promise<T> =>
+        options?.httpClient?.get ? options.httpClient.get<T>(path) : defaultClient.get<T>(path);
+    const restGetPages = <T>(path: string): Promise<T[]> =>
+        options?.httpClient?.getPages ? options.httpClient.getPages<T>(path) : defaultClient.getPages<T>(path);
+    const restGetIfChanged = <T>(path: string, etag?: string) =>
+        options?.httpClient?.getIfChanged
+            ? options.httpClient.getIfChanged<T>(path, etag)
+            : defaultClient.getIfChanged<T>(path, etag);
     const graphqlClient: Pick<GitHubHttpClient, 'graphql'> = options?.httpClient?.graphql
         ? { graphql: options.httpClient.graphql.bind(options.httpClient) }
         : defaultClient;
-    const github = async (path: string, method = 'GET', body?: unknown, pinGithubHost = false) =>
+    const github = async (path: string, method: 'POST' | 'PATCH', body?: unknown) =>
         JSON.parse(
             await providerCommand(
                 'gh',
                 [
                     'api',
-                    ...(pinGithubHost ? ['--hostname', 'github.com'] : []),
+                    '--hostname',
+                    'github.com',
                     path,
                     '--method',
                     method,
@@ -128,7 +136,7 @@ export function structureProvider(options?: {
         const cacheKey = `${process.env.GH_PATH ?? 'gh'}:${path}`;
         const generation = commentCacheGeneration;
         const cached = pageCache.get(cacheKey);
-        const answer = await httpClient.getIfChanged<{ body: string }[]>(path, cached?.etag);
+        const answer = await restGetIfChanged<{ body: string }[]>(path, cached?.etag);
 
         if (!answer) {
             if (cached) return cached.comments;
@@ -204,7 +212,7 @@ export function structureProvider(options?: {
     const markStructural = async (repository: string, number: number) => {
         if (!labelRepos.has(repository)) {
             try {
-                await github(`repos/${repository}/labels/${STRUCTURE_LABEL}`);
+                await restGet<Record<string, unknown>>(`repos/${repository}/labels/${STRUCTURE_LABEL}`);
             } catch (error) {
                 if (!/404/.test(fail(error))) throw error;
 
@@ -310,7 +318,7 @@ export function structureProvider(options?: {
     };
     const read = async (repository: string, number: number) => {
         if (repository.split('/').length === 2) {
-            const raw = await github(`repos/${repository}/issues/${number}`);
+            const raw = await restGet<Record<string, unknown>>(`repos/${repository}/issues/${number}`);
             const ticket = asTicket(repository, raw);
 
             if ((raw.labels as { name: string }[] | undefined)?.some((label) => label.name === STRUCTURE_LABEL)) {
@@ -356,8 +364,8 @@ export function structureProvider(options?: {
         }
 
         // Read the issue's own body, never the structure metadata projected from comments.
-        // Pin github.com so the issue read, GraphQL edit-history read, and collaborator permissions stay on one host.
-        const raw = await github(`repos/${repository}/issues/${number}`, 'GET', undefined, true);
+        // The HTTP client pins api.github.com so issue, GraphQL edit-history, and permission reads stay on one host.
+        const raw = await restGet<Record<string, unknown>>(`repos/${repository}/issues/${number}`);
         const ticket: StructureTicket = {
             ...asTicket(repository, raw),
             issue: { state: String(raw.state), assignees: (raw.assignees as { login: string }[] | undefined) ?? [] },
@@ -386,11 +394,8 @@ export function structureProvider(options?: {
             const permissions = new Map<string, Promise<boolean | undefined>>();
             const readPermission = async (login: string) => {
                 try {
-                    const raw = await github(
+                    const raw = await restGet<Record<string, unknown>>(
                         `repos/${repository}/collaborators/${encodeURIComponent(login)}/permission`,
-                        'GET',
-                        undefined,
-                        true,
                     );
 
                     return ['admin', 'maintain', 'write'].includes(String(raw.permission));
@@ -505,16 +510,9 @@ export function structureProvider(options?: {
         read,
         find: async (repository, identity) => {
             if (repository.split('/').length === 2) {
-                const pages = JSON.parse(
-                    await providerCommand('gh', [
-                        'api',
-                        '--hostname',
-                        'github.com',
-                        `repos/${repository}/issues?state=all&per_page=100`,
-                        '--paginate',
-                        '--slurp',
-                    ]),
-                ) as Record<string, unknown>[][];
+                const pages = await restGetPages<Record<string, unknown>[]>(
+                    `repos/${repository}/issues?state=all&per_page=100`,
+                );
 
                 return pages
                     .flat()
@@ -626,7 +624,7 @@ export function structureProvider(options?: {
         readComment: async (ticket, id) => {
             const raw =
                 ticket.repository.split('/').length === 2
-                    ? await github(`repos/${ticket.repository}/issues/comments/${id}`)
+                    ? await restGet<Record<string, unknown>>(`repos/${ticket.repository}/issues/comments/${id}`)
                     : await azure(ticket.repository, 'comments', [`workItemId=${ticket.number}`, `commentId=${id}`]);
 
             return textField(raw[ticket.repository.split('/').length === 2 ? 'body' : 'text']);

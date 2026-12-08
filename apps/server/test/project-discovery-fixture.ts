@@ -26,6 +26,7 @@ interface FakeGhState {
     changes?: unknown[];
     items?: { content?: FakeIssue }[];
     repoIssues?: Record<string, FakeIssue[]>;
+    repoLabels?: Record<string, string[]>;
     unindexed?: string[];
     builds?: unknown[];
     blocked?: unknown[];
@@ -227,6 +228,37 @@ globalThis.fetch = async (input, init) => {
     appendFileSync(stateFile + '.http', JSON.stringify(['http-get', url]) + '\n');
 
     const options = JSON.parse(readFileSync(stateFile, 'utf8')) as FakeGhState;
+    const pathname = new URL(url).pathname;
+    const issueMatch = /^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)$/.exec(pathname);
+
+    if (issueMatch) {
+        const repoIssues = loadRepoIssues(options);
+        const issue = (repoIssues[issueMatch[1]!] ?? []).find((item) => item.number === Number(issueMatch[2]));
+
+        if (!issue) return jsonResponse({ message: 'Not Found' }, 404);
+
+        return jsonResponse({
+            number: issue.number,
+            title: issue.title ?? '',
+            html_url: issue.url,
+            body: issue.body ?? '',
+            labels: issue.labels?.nodes ?? [],
+            state: (issue.state ?? 'OPEN').toLowerCase(),
+            type: issue.issueType ?? null,
+            updated_at: issue.updatedAt ?? '',
+        });
+    }
+
+    const labelMatch = /^\/repos\/([^/]+\/[^/]+)\/labels\/([^/]+)$/.exec(pathname);
+
+    if (labelMatch) {
+        const label = decodeURIComponent(labelMatch[2]!);
+
+        if (!(options.repoLabels?.[labelMatch[1]!] ?? []).includes(label))
+            return jsonResponse({ message: 'Not Found' }, 404);
+
+        return jsonResponse({ name: label });
+    }
 
     if (!options.changes) return new Response(null, { status: 304 });
 

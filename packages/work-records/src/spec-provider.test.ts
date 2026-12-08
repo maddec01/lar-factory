@@ -57,15 +57,16 @@ writeFileSync(path,JSON.stringify(state));process.stdout.write(JSON.stringify(re
     chmodSync(file, 0o755);
     vi.stubEnv(command === 'gh' ? 'GH_PATH' : 'AZ_PATH', file);
 
+    const httpGets: string[] = [];
+
     if (command === 'gh') {
         vi.stubEnv('GH_TOKEN', '');
         vi.stubEnv('GITHUB_TOKEN', '');
         vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
             const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+            const current = JSON.parse(readFileSync(state, 'utf8'));
 
             if (url === 'https://api.github.com/graphql' && (init?.method ?? 'GET').toUpperCase() === 'POST') {
-                const current = JSON.parse(readFileSync(state, 'utf8'));
-
                 return new Response(
                     JSON.stringify({
                         data: {
@@ -83,6 +84,17 @@ writeFileSync(path,JSON.stringify(state));process.stdout.write(JSON.stringify(re
                 );
             }
 
+            if (url.startsWith('https://api.github.com/repos/')) {
+                httpGets.push(url);
+
+                const payload = url.includes('/collaborators/') ? { permission: current.permission } : current;
+
+                return new Response(JSON.stringify(payload), {
+                    status: 200,
+                    headers: { 'content-type': 'application/json' },
+                });
+            }
+
             throw new Error(`Unexpected fetch ${url}`);
         });
     }
@@ -90,6 +102,7 @@ writeFileSync(path,JSON.stringify(state));process.stdout.write(JSON.stringify(re
     return {
         read: () => JSON.parse(readFileSync(state, 'utf8')),
         change: (value: object) => writeFileSync(state, JSON.stringify(value)),
+        httpGets: () => [...httpGets],
         calls: () =>
             readFileSync(calls, 'utf8')
                 .split('\n')
@@ -125,9 +138,10 @@ test('GitHub reads body and title editor permissions, and a Spec write patches t
     const apiCalls = f.calls().filter((args) => args[0] === 'api');
     const readSpecApiCalls = apiCalls.filter((args) => !args.includes('PATCH'));
 
-    expect(readSpecApiCalls.length).toBeGreaterThan(0);
-    expect(readSpecApiCalls.every((args) => args[1] === '--hostname' && args[2] === 'github.com')).toBe(true);
-    expect(apiCalls.filter((args) => args.includes('graphql'))).toEqual([]);
+    expect(readSpecApiCalls).toEqual([]);
+    expect(apiCalls.filter((args) => args.includes('PATCH'))).toHaveLength(1);
+    expect(f.httpGets()).toContain('https://api.github.com/repos/example/widget/issues/7');
+    expect(f.httpGets()).toContain('https://api.github.com/repos/example/widget/collaborators/member/permission');
 });
 
 test('GitHub rereads just before PATCH and refuses a concurrent title or body change', async () => {

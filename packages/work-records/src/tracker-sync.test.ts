@@ -190,16 +190,15 @@ if(args[0]==='auth'&&args[1]==='token'&&args[2]==='--hostname'&&args[3]==='githu
 const path=args.find(arg=>arg.startsWith('repos/')),method=args.includes('--method')?args[args.indexOf('--method')+1]:'GET';
 const payload=args.includes('--input')?JSON.parse(readFileSync(0,'utf8')):undefined;
 const emit=value=>process.stdout.write(JSON.stringify(value)),save=()=>{const next=stateFile+'.'+process.pid;writeFileSync(next,JSON.stringify(state));renameSync(next,stateFile);};
-if(method!=='GET')state.writes.push({path,method,payload});
+if(method==='GET')throw Error('Read-only GitHub REST calls must use GitHubHttpClient, not gh api: '+JSON.stringify(args));
+state.writes.push({path,method,payload});
 if(method==='PATCH')throw Error('Structural writes must never PATCH authored issue bodies');
-if(path.endsWith('/labels/linked-work'))emit({name:'linked-work'});
-else if(path.endsWith('/issues/1/labels')){state.labels=[{name:'linked-work'}];save();emit(state.labels);}
+if(path.endsWith('/issues/1/labels')){state.labels=[{name:'linked-work'}];save();emit(state.labels);}
 else if(path.endsWith('/issues/1/comments')){
  if(state.interleave){state.body='Author edited between the structure read and append.';state.interleave=false;}
  const id=String(++state.next);state.comments.push({id,body:payload.body});save();emit({id});
-}else if(path.endsWith('/issues/1'))emit({number:1,html_url:'https://github.com/team/server/issues/1',body:state.body,labels:state.labels,comments:state.comments.length,updated_at:String(state.comments.length)});
-else throw Error('Unexpected fake GitHub call '+JSON.stringify(args));
-if(method!=='GET')save();
+}else throw Error('Unexpected fake GitHub call '+JSON.stringify(args));
+save();
 `,
         { mode: 0o755 },
     );
@@ -212,10 +211,35 @@ if(method!=='GET')save();
     vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
         const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
 
-        if (url.origin !== 'https://api.github.com' || !url.pathname.endsWith('/issues/1/comments'))
-            throw Error(`Unexpected fetch ${url.href}`);
+        if (url.origin !== 'https://api.github.com') throw Error(`Unexpected fetch ${url.href}`);
 
-        const current = JSON.parse(readFileSync(state, 'utf8')) as { comments: { id: string; body: string }[] };
+        const current = JSON.parse(readFileSync(state, 'utf8')) as {
+            body: string;
+            labels: { name: string }[];
+            comments: { id: string; body: string }[];
+        };
+
+        if (url.pathname.endsWith('/labels/linked-work'))
+            return new Response(JSON.stringify({ name: 'linked-work' }), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+            });
+
+        if (url.pathname.endsWith('/issues/1'))
+            return new Response(
+                JSON.stringify({
+                    number: 1,
+                    html_url: 'https://github.com/team/server/issues/1',
+                    body: current.body,
+                    labels: current.labels,
+                    comments: current.comments.length,
+                    updated_at: String(current.comments.length),
+                }),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+
+        if (!url.pathname.endsWith('/issues/1/comments')) throw Error(`Unexpected fetch ${url.href}`);
+
         const page = Number(url.searchParams.get('page') || 1);
         const value = current.comments.slice((page - 1) * 100, page * 100);
         const etag = `"fixture-${current.comments.length}-${page}"`;
@@ -284,18 +308,6 @@ if(method!=='GET')save();
     await expect(provider.read('team/server', 1)).rejects.toThrow('concurrent tracker versions');
 
     // In-flight comment reads invalidated by clearGithubCommentCache() must not repopulate the cache.
-    const cacheDir = handles.at(-1)!.dir;
-    const raceGh = join(cacheDir, 'race-gh.mjs');
-
-    writeFileSync(
-        raceGh,
-        `#!/usr/bin/env node
-process.stdout.write(JSON.stringify({number:2,html_url:'https://github.com/team/server/issues/2',body:'',labels:[{name:'linked-work'}],comments:1,updated_at:'1'}));
-`,
-        { mode: 0o755 },
-    );
-    vi.stubEnv('GH_PATH', raceGh);
-
     let markStarted!: () => void;
     const started = new Promise<void>((resolve) => (markStarted = resolve));
     let releaseComment!: () => void;
@@ -303,6 +315,16 @@ process.stdout.write(JSON.stringify({number:2,html_url:'https://github.com/team/
     const seenEtags: (string | undefined)[] = [];
     const racingProvider = structureProvider({
         httpClient: {
+            async get<T>() {
+                return {
+                    number: 2,
+                    html_url: 'https://github.com/team/server/issues/2',
+                    body: '',
+                    labels: [{ name: 'linked-work' }],
+                    comments: 1,
+                    updated_at: '1',
+                } as unknown as T;
+            },
             async getIfChanged<T>(_path: string, etag?: string) {
                 commentCalls++;
                 seenEtags.push(etag);
@@ -431,6 +453,7 @@ import assert from 'node:assert/strict';
 const args=process.argv.slice(2), value=flag=>args[args.indexOf(flag)+1];
 if(args[0]==='api') {
  const input=JSON.parse(readFileSync(0,'utf8'));
+ assert.equal(value('--hostname'),'github.com');
  assert.equal(value('--method'),'POST');
  assert.deepEqual(input,{title:'Failure',body:'## Steps',labels:['backend'],type:'Bug',assignees:['writer'],milestone:12});
  process.stdout.write(JSON.stringify({number:8,title:input.title,body:input.body,updated_at:'1'}));
@@ -451,6 +474,7 @@ if(args[0]==='api') {
 `,
         { mode: 0o755 },
     );
+    vi.stubEnv('GH_HOST', 'ghe.example.com');
     vi.stubEnv('GH_PATH', cli);
     vi.stubEnv('AZ_PATH', cli);
     vi.stubEnv('LAR_FACTORY_AZURE_READ_ONLY', '');
@@ -557,4 +581,42 @@ test('legacy snapshot chunks still recover without structural publication', asyn
 
     expect(recovered.snapshot).toEqual(snapshot);
     expect(fake.writes).toEqual([]);
+});
+
+test('structureProvider routes find, readComment, and label checks through injected httpClient without gh api reads', async () => {
+    const getPaths: string[] = [];
+    const pagePaths: string[] = [];
+    const provider = structureProvider({
+        httpClient: {
+            async get<T>(path: string) {
+                getPaths.push(path);
+
+                if (path === 'repos/team/server/issues/comments/55') return { body: 'chunk-body' } as T;
+
+                throw new Error(`GitHub API GET ${path} failed: HTTP 500: boom`);
+            },
+            async getPages<T>(path: string) {
+                pagePaths.push(path);
+
+                return [
+                    [
+                        { number: 1, body: '<!-- {"identity":"id-1"} -->', updated_at: '1' },
+                        { number: 2, body: '<!-- {"identity":"id-1"} -->', pull_request: {}, updated_at: '1' },
+                    ],
+                    [{ number: 3, body: '<!-- {"identity":"id-1"} -->', updated_at: '2' }],
+                ] as unknown as T[];
+            },
+        },
+    });
+
+    const matches = await provider.find('team/server', 'id-1');
+
+    expect(matches.map((ticket) => ticket.number)).toEqual([1, 3]);
+    expect(pagePaths).toEqual(['repos/team/server/issues?state=all&per_page=100']);
+
+    const comment = await provider.readComment({ repository: 'team/server', number: 1, body: '', version: '1' }, '55');
+
+    expect(comment).toBe('chunk-body');
+    expect(getPaths).toEqual(['repos/team/server/issues/comments/55']);
+    await expect(provider.read('team/server', 99)).rejects.toThrow('HTTP 500: boom');
 });

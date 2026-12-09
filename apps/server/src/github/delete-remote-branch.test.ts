@@ -6,12 +6,13 @@ import { afterEach, expect, test, vi } from 'vite-plus/test';
 
 import { prHost } from '../config/pr-host.ts';
 import { lookUpTools } from '../tools/tools.ts';
-import { deleteRemoteBranch, editPrBody, invalidateGitHubAuthCache, readPrBody } from './github.ts';
+import { deleteRemoteBranch, editPrBody, ghCooldown, invalidateGitHubAuthCache, readPrBody } from './github.ts';
 
 const dirs: string[] = [];
 
 afterEach(() => {
     invalidateGitHubAuthCache();
+    ghCooldown.reset();
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
     for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });

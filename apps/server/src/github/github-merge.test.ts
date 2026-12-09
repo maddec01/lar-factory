@@ -8,13 +8,14 @@ vi.mock('../tools/run-tool.ts', () => ({
 import { runTool } from '../tools/run-tool.ts';
 import { lookUpTools } from '../tools/tools.ts';
 import { githubMerge } from './github-merge.ts';
-import { invalidateGitHubAuthCache } from './github.ts';
+import { ghCooldown, invalidateGitHubAuthCache } from './github.ts';
 
 afterEach(() => {
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
     vi.mocked(runTool).mockReset();
     invalidateGitHubAuthCache();
+    ghCooldown.reset();
 });
 
 const pr = {

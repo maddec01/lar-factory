@@ -37,6 +37,7 @@ import { repoIssues } from './repo-issues.ts';
 const dirs: string[] = [];
 
 afterEach(() => {
+    ghCooldown.reset();
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
     for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
@@ -63,7 +64,6 @@ test('conditional reads report HTTP 403 header rate limits and 429 to cooldown, 
     await assert.rejects(getIfChanged('repos/a/b/issues', undefined, client, cooldown), /gh is rate limited/);
     assert.equal(fetchCalls, 1);
 
-    // Comment-page 429 is tested in the final test below against the real board ghCooldown.
     // 200 and 304 both clear backoff via succeeded().
     const cleared = createCooldown('gh');
     let succeededCount = 0;
@@ -246,6 +246,22 @@ process.exit(1);
     await assert.rejects(boardGitHubHttpClient.post('repos/a/b/labels', { name: 'x' }), /gh is rate limited/);
     await assert.rejects(boardGitHubHttpClient.patch('repos/a/b/pulls/1', { body: 'x' }), /gh is rate limited/);
     await assert.rejects(boardGitHubHttpClient.delete('repos/a/b/labels/x'), /gh is rate limited/);
+
+    invalidateGitHubAuthCache();
+    assert.ok(ghCooldown.until() > Date.now(), 'invalidateGitHubAuthCache does not clear active ghCooldown');
+    await assert.rejects(getIfChanged('repos/a/b/issues', undefined), /gh is rate limited/);
+});
+
+test('tripping ghCooldown in an earlier test does not rate-limit a subsequent test in the same file', async () => {
+    assert.equal(ghCooldown.until(), 0);
+
+    const client = createGitHubHttpClient({
+        env: { GH_TOKEN: 'test-token' },
+        fetch: async () => new Response('[]', { status: 200, headers: { etag: 'W/"1"' } }),
+    });
+    const result = await getIfChanged<unknown[]>('repos/a/b/issues', undefined, client);
+
+    assert.deepEqual(result, { body: [], etag: 'W/"1"' });
 });
 
 test('repository role alone never proves token write access', async () => {

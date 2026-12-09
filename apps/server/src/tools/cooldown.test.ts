@@ -13,3 +13,20 @@ test('a rate limit holds every call back until the limit resets', async () => {
     cooldown.check(10_000);
     assert.equal(cooldown.until(10_000), 0);
 });
+
+test('reset clears an active cooldown window and restores the initial backoff duration', async () => {
+    const cooldown = createCooldown('gh');
+
+    await cooldown.failed('HTTP 429 Too Many Requests', 1_000);
+    assert.equal(cooldown.until(1_000), 61_000);
+    await cooldown.failed('HTTP 429 Too Many Requests', 61_000);
+    assert.equal(cooldown.until(61_000), 181_000);
+    assert.throws(() => cooldown.check(61_000), /gh is rate limited/);
+
+    cooldown.reset();
+    assert.equal(cooldown.until(61_000), 0);
+    cooldown.check(61_000);
+
+    await cooldown.failed('HTTP 429 Too Many Requests', 200_000);
+    assert.equal(cooldown.until(200_000), 260_000);
+});

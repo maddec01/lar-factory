@@ -11,6 +11,8 @@ export interface Cooldown {
     check(now?: number): void;
     /** Takes in a failed call's error text; a rate limit starts a cooldown until `reset` finds the reset, else a backoff. */
     failed(detail: string, now?: number): Promise<void>;
+    /** Clears any active cooldown window and resets the backoff wait to its initial duration. */
+    reset(): void;
     /** A call went through, so the next rate limit backs off from the start again. */
     succeeded(): void;
     /** When calls resume, in ms since the epoch; 0 while the tool isn't cooling down. */
@@ -36,6 +38,10 @@ export function createCooldown(tool: string, reset: () => Promise<number | null>
 
             until = at !== null && at > now ? at : now + wait;
             wait = Math.min(wait * 2, LONGEST_WAIT_MS);
+        },
+        reset() {
+            until = 0;
+            wait = FIRST_WAIT_MS;
         },
         succeeded() {
             wait = FIRST_WAIT_MS;

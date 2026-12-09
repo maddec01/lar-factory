@@ -16,6 +16,7 @@ import {
 import { useLayoutEffect, useRef } from 'react';
 
 import { AccessList, AccessReason } from './AccessList';
+import { BuildMethodField } from './BuildMethodField';
 import { shownDrafts, useEditStore, type Drafts, type DraftSetting } from './EditStore';
 import { EditVocabulary } from './EditVocabulary';
 import { IssueDefaults } from './IssueDefaults';
@@ -189,21 +190,11 @@ export function ProjectPage({ setup }: { setup: RepositorySetup }) {
                     {text('skills', 'Project skills')}
                     {resetButton('skills')}
                 </FieldRow>
-                <FieldRow
-                    id="buildMethod"
-                    label="Build method"
-                    help="How builds write and keep tests. New runs use it."
+                <BuildMethodField
+                    value={choices.buildMethod}
+                    onChange={(value) => void choose(repo, 'buildMethod', value)}
                     error={errors.buildMethod}
-                >
-                    <OptionSelect
-                        label="Build method"
-                        presentation="setting"
-                        writesOnPick
-                        value={choices.buildMethod}
-                        onChange={(value) => void choose(repo, 'buildMethod', value)}
-                        options={BUILD_METHOD_OPTIONS}
-                    />
-                </FieldRow>
+                />
             </SettingsGroup>
             <SettingsGroup
                 title="Access"
@@ -223,11 +214,6 @@ export function ProjectPage({ setup }: { setup: RepositorySetup }) {
         </Stack>
     );
 }
-
-const BUILD_METHOD_OPTIONS: { value: RepositorySetup['buildMethod']; label: string }[] = [
-    { value: 'tdd', label: 'TDD' },
-    { value: 'prove-it', label: 'Prove it' },
-];
 
 /** The text fields a draft holds until Settings' footer saves them. */
 const TEXT_FIELDS: (keyof Drafts)[] = ['role', 'team', 'skills', 'glossary', 'adrs'];

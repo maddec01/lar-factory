@@ -253,7 +253,7 @@ it.each([
             expect(args.task).toContain("export LAR_FACTORY_AZURE_READ_ONLY='1'");
             expect(args.task).toContain('All Azure DevOps organizations are read-only.');
             expect(args.task).toContain(`Use '${join(f.dir, 'lar-work').replaceAll("'", "'\\''")}' for work records.`);
-            expect(args.task).toContain('Frozen project skills: []\nFrozen build method: TDD\nFrozen retro: on\n');
+            expect(args.task).toContain('Frozen project skills: []\nFrozen build method: Prove it\nFrozen retro: on\n');
             expect(args.task).toContain('shared/orchestration.md');
             expect(args.task).toContain('Implement the brief.');
 

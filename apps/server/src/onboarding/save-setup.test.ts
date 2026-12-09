@@ -31,6 +31,7 @@ test('onboarding saves local settings, optional purpose and sharing on by defaul
         role: '',
         structureSync: true,
         domainDocs: { kind: 'off' },
+        buildMethod: 'prove-it',
     });
 
     const file = JSON.parse(await readFile(join(dir, 'repository-settings.json'), 'utf8'));
@@ -101,4 +102,17 @@ test('onboarding refuses missing terms and unverified field access before persis
         ).toMatchObject({ status: labels[0] === 'missing' ? 400 : 403 });
         expect(readRepositoryList(dir)).toEqual([]);
     }
+});
+
+test('onboarding saves a chosen Build method and refuses an invalid one', async (t) => {
+    const dir = await folder(t);
+
+    expect(await saveSetup({ ...answers, buildMethod: 'waterfall' }, dir, allowed)).toMatchObject({ status: 400 });
+    expect(readRepositoryList(dir)).toEqual([]);
+
+    expect(await saveSetup({ ...answers, buildMethod: 'tdd' }, dir, allowed)).toEqual({ onboarding: [] });
+    expect(readRepositorySetups(dir)[0]).toMatchObject({
+        buildMethod: 'tdd',
+        sources: { buildMethod: 'local' },
+    });
 });

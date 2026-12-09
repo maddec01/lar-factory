@@ -166,7 +166,7 @@ export function captureRunSettings(workId: string, value: SnapshotRunInput, sett
         reviewers,
         skills,
         ...(input.release !== undefined && { release: input.release as string }),
-        buildMethod: value.buildMethod ?? 'tdd',
+        buildMethod: value.buildMethod ?? 'prove-it',
     };
 }
 

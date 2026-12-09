@@ -3,7 +3,7 @@
 import { effectiveVocabulary, type BoardData, type RepositorySetup } from '@lar-factory/shared';
 import { expect, test, vi } from 'vite-plus/test';
 
-import { $, $$, chooseOption, fetchMock, mountPage, sample, settle, text } from '@/test/PageTest';
+import { $, $$, fetchMock, mountPage, sample, settle, text } from '@/test/PageTest';
 
 const REPO = 'team/app';
 
@@ -14,7 +14,7 @@ const SETUP: RepositorySetup = {
     labels: ['area: server'],
     domainDocs: { kind: 'off' },
     skills: [],
-    buildMethod: 'tdd',
+    buildMethod: 'prove-it',
     ...effectiveVocabulary(),
     access: {
         'push-branch': 'allowed',
@@ -215,14 +215,22 @@ test('leaving the project page closes a dirty label picker with one complete kin
     expect(sent).toEqual([{ repo: REPO, change: 'vocabulary', key: 'bug', value: { type: null, labels: ['triage'] } }]);
 });
 
-test('the Build method shows TDD until chosen, and a choice saves at once and shows what the board saved', async () => {
-    const saved = boardWith({ buildMethod: 'prove-it', sources: { ...SETUP.sources, buildMethod: 'local' } });
+test('the Build method explains both options, shows Prove it until chosen, and saves a choice at once', async () => {
+    const saved = boardWith({ buildMethod: 'tdd', sources: { ...SETUP.sources, buildMethod: 'local' } });
     const sent = serve(boardWith(), () => ({ body: { board: saved, error: null } }));
-    const picker = () => setting('buildMethod').querySelector('[role="combobox"]')!;
+    const option = (value: 'prove-it' | 'tdd') => setting('buildMethod').querySelector(`[data-choice="${value}"]`)!;
+    const radio = (value: 'prove-it' | 'tdd') => option(value).querySelector<HTMLInputElement>('input[type="radio"]')!;
 
     await openEdit(boardWith());
-    expect(text(picker())).toBe('TDD');
-    await chooseOption(picker(), 'Prove it');
-    expect(sent).toEqual([{ repo: REPO, change: 'override', key: 'buildMethod', value: 'prove-it' }]);
-    expect(text(picker()), 'from the saved board once the draft clears').toBe('Prove it');
+    expect(
+        text(option('prove-it'))
+            .replace(/Prove it|Recommended/g, '')
+            .trim().length,
+    ).toBeGreaterThan(0);
+    expect(text(option('tdd')).replace('TDD', '').trim().length).toBeGreaterThan(0);
+    expect(radio('prove-it').checked).toBe(true);
+    expect(radio('tdd').checked).toBe(false);
+    await settle(() => radio('tdd').click());
+    expect(sent).toEqual([{ repo: REPO, change: 'override', key: 'buildMethod', value: 'tdd' }]);
+    expect(radio('tdd').checked, 'from the saved board once the draft clears').toBe(true);
 });

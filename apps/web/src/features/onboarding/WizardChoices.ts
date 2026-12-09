@@ -10,6 +10,7 @@ import {
     type RepositoryItemSource,
     type SetupDetection,
 } from '@lar-factory/shared';
+import type { BuildMethod } from '@lar-factory/shared/run-settings';
 
 export const STEP_TITLES = { project: 'Project', access: 'Access', work: 'Work and docs' } as const;
 export type StepId = keyof typeof STEP_TITLES;
@@ -23,6 +24,7 @@ export interface Answers {
     role: string;
     domainDocs: DomainDocLocation;
     skills: string[];
+    buildMethod: BuildMethod;
     structureSync: boolean;
     createIssuesFromAddItem: boolean;
     createIssuesFromRetro: boolean;
@@ -85,6 +87,7 @@ function defaultsOf(detection: SetupDetection): Answers {
         writeRefinedSpec: true,
         domainDocs: found(detection.domainDocs) ?? { kind: 'off' },
         skills: [],
+        buildMethod: 'prove-it',
         structureSync: true,
     };
 }

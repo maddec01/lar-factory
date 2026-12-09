@@ -442,9 +442,9 @@ export const useWizardStore = create<WizardState>()((set, get) => {
             });
         },
         choose: (change) => {
-            const { run } = get();
+            const { run, finish } = get();
 
-            if (run) set({ run: { ...run, choices: { ...run.choices, ...change } } });
+            if (run && finish.state !== 'saving') set({ run: { ...run, choices: { ...run.choices, ...change } } });
         },
         next: async () => {
             const { run, projects, detection } = get();

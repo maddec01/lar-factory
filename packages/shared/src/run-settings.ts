@@ -55,7 +55,7 @@ export interface SnapshotRunInput {
     skills: string[];
     /** The app release the run starts on, which names its release folder; absent without a packaged app. */
     release?: string;
-    /** The project's Build method as the run starts; TDD when absent. */
+    /** The project's Build method as the run starts; Prove it when absent. */
     buildMethod?: BuildMethod;
 }
 

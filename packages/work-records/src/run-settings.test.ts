@@ -129,15 +129,15 @@ it('records the release a run starts on, and none for a run started without one 
         );
 });
 
-it('freezes the project Build method, keeps it after the setting changes, and reads a run without one as TDD', async () => {
+it('freezes the project Build method, keeps it after the setting changes, and defaults a new run without one to Prove it', async () => {
     const { records, workId, revision } = await fixture();
     const proveIt = records.snapshotRun(workId, revision(), { ...input('run-1'), buildMethod: 'prove-it' });
 
     expect(records.snapshotRun(workId, revision(), { ...input('run-1'), buildMethod: 'tdd' })).toEqual(proveIt);
     expect(proveIt.buildMethod).toBe('prove-it');
     expect(records.snapshotRun(workId, revision(), { ...input('run-2'), buildMethod: 'tdd' }).buildMethod).toBe('tdd');
-    expect(records.snapshotRun(workId, revision(), input('run-3')).buildMethod).toBe('tdd');
-    expect(records.runSettings(workId).runs.map((run) => run.buildMethod)).toEqual(['prove-it', 'tdd', 'tdd']);
+    expect(records.snapshotRun(workId, revision(), input('run-3')).buildMethod).toBe('prove-it');
+    expect(records.runSettings(workId).runs.map((run) => run.buildMethod)).toEqual(['prove-it', 'tdd', 'prove-it']);
     expect(() =>
         records.snapshotRun(workId, revision(), {
             ...input('run-4'),

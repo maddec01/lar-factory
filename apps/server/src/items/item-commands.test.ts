@@ -25,6 +25,8 @@ import { afterEach, test, vi } from 'vite-plus/test';
 import { completeBrief } from '../../test/complete-brief.ts';
 import { LISTED, MANIFEST_ONLY, reportedModelSource } from '../../test/reported-model-source.ts';
 import { createBoardState } from '../board/board-state.ts';
+import { saveOnboarded } from '../config/repository-config.ts';
+import { setOverride } from '../config/repository-settings.ts';
 import { boardSessionAuthority } from '../t3/board-session.ts';
 import { launchThread, type LaunchContext } from '../t3/launch-thread.ts';
 import { subscribeProjects } from '../t3/project-subscription.ts';
@@ -1498,6 +1500,10 @@ for (const kind of ['build'] as ('issue' | 'concept' | 'decision' | 'build')[])
             executionReport: { source: 't3', reference: 'configured', actual: executionSettingsOf(selection!) },
         }));
         let available = false;
+
+        saveOnboarded(WEB, null, dir);
+        setOverride(WEB, 'buildMethod', 'tdd', dir);
+
         const { commands } = commandsOn([], undefined, records, [], undefined, undefined, undefined, {
             factoryContext: {
                 dataDir: dir,
@@ -2259,6 +2265,9 @@ async function runBoard(kind: 'issue' | 'build', records?: WorkRecords) {
         'lar-shape': join(dir, 'bundles', release, 'skills/lar-shape/SKILL.md'),
         'lar-build': join(dir, 'bundles', release, 'skills/lar-build/SKILL.md'),
     });
+
+    saveOnboarded(WEB, null, dir);
+
     const work =
         kind === 'build'
             ? records.importTicket({ title: 'Configured', repository: WEB, kind, status: 'Ready', ticket: `${WEB}#5` })
@@ -2331,7 +2340,7 @@ for (const kind of ['issue', 'build'] as const)
         assert.ok(block.includes(JSON.stringify(runs[0]!.thread)), 'the thread verifies its own target');
 
         if (kind === 'build') {
-            assert.match(block, /^Frozen build method: TDD$/m);
+            assert.match(block, /^Frozen build method: Prove it$/m);
             assert.match(block, /^Frozen retro: on$/m);
         } else assert.doesNotMatch(block, /^Frozen (?:build method|retro):/m);
 

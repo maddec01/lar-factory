@@ -2,6 +2,7 @@ export { AccessList, AccessReason } from './AccessList';
 export type { AccessRow } from './AccessList';
 export { accessExplanation, accessRows, operationNames } from './RepositoryAccess';
 export { useEditStore } from './EditStore';
+export { BuildMethodField } from './BuildMethodField';
 export { IssueDefaults } from './IssueDefaults';
 export { ProjectChoiceIcon, ProjectIcon } from './ProjectIcon';
 export { ProjectPage } from './ProjectPage';

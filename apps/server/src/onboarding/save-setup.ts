@@ -12,6 +12,7 @@ import {
     saveVocabularyLabels,
     type VocabularyReads,
 } from '@lar-factory/shared/publication-settings';
+import { isBuildMethod } from '@lar-factory/shared/run-settings';
 import { isVocabularyMapping, vocabularySelectionProblem } from '@lar-factory/shared/vocabulary';
 
 import { isRepo, saveConnections, saveOnboarded, stillOnboarding } from '../config/repository-config.ts';
@@ -52,6 +53,7 @@ function answersOf({
     itemSource,
     domainDocs,
     skills,
+    buildMethod = 'prove-it',
     structureSync,
     vocabulary,
     createIssuesFromAddItem = true,
@@ -60,6 +62,8 @@ function answersOf({
 }: Record<string, unknown>): LocalSetupAnswers | null {
     if ([createIssuesFromAddItem, createIssuesFromRetro, writeRefinedSpec].some((value) => typeof value !== 'boolean'))
         return null;
+
+    if (!isBuildMethod(buildMethod)) return null;
 
     if (vocabulary !== undefined && !isVocabularyMapping(vocabulary)) return null;
 
@@ -89,6 +93,7 @@ function answersOf({
         itemSource,
         domainDocs,
         skills,
+        buildMethod,
         createIssuesFromAddItem,
         createIssuesFromRetro,
         writeRefinedSpec,
@@ -119,8 +124,8 @@ export async function saveSetup(
         return { status: 400, error: ANSWERS };
     }
 
-    const { role, itemSource, domainDocs, skills } = answers;
-    const fits = validateRepositorySettings({ role, itemSource, domainDocs, skills }, onAzure(repo));
+    const { role, itemSource, domainDocs, skills, buildMethod } = answers;
+    const fits = validateRepositorySettings({ role, itemSource, domainDocs, skills, buildMethod }, onAzure(repo));
 
     if (fits) return { status: 400, error: `${repo}: ${fits}.` };
 

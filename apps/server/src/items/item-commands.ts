@@ -399,12 +399,12 @@ async function recoverStartedThread(
     return findStartedThread(projectId, messages, known);
 }
 
-/** The Build method in the repository's local settings, or TDD. */
-function selectedBuildMethod(repo: string): BuildMethod {
+/** The Build method in the repository's local settings, or Prove it. */
+function selectedBuildMethod(repo: string, dir?: string): BuildMethod {
     try {
-        return readRepositorySetups().find((setup) => sameRepo(setup.repo, repo))?.buildMethod ?? 'tdd';
+        return readRepositorySetups(dir).find((setup) => sameRepo(setup.repo, repo))?.buildMethod ?? 'prove-it';
     } catch {
-        return 'tdd';
+        return 'prove-it';
     }
 }
 
@@ -460,8 +460,8 @@ export function createItemCommands({
     recoverThread = recoverStartedThread,
     shapingThreadCleanupChoice = readShapingThreadCleanup,
     skillsOf = selectedSkills,
-    buildMethodOf = selectedBuildMethod,
     factoryContext = currentFactoryContext(),
+    buildMethodOf = (repo) => selectedBuildMethod(repo, factoryContext?.dataDir),
     runLaunchDeps,
     verificationDeps,
     prFeedbackDeps,

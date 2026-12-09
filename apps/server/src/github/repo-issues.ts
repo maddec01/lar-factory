@@ -21,7 +21,7 @@ const CHANGES_PAGE = 30;
 export function repoIssues(
     repo: string,
     run?: (args: string[]) => Promise<string>,
-    httpClient?: Pick<GitHubHttpClient, 'get' | 'getIfChanged' | 'graphql' | 'patch'>,
+    httpClient?: Pick<GitHubHttpClient, 'get' | 'getWithHeaders' | 'getIfChanged' | 'graphql' | 'patch'>,
 ): ItemSource {
     // Whether a read succeeded, after which a read searches the closed issues only when their one page might miss some.
     let readOnce = false;

@@ -1068,6 +1068,17 @@ const OBSERVE_ISSUE_QUERY = `query($owner: String!, $name: String!, $number: Int
   }
 }`;
 
+const OPEN_PR_BY_HEAD_QUERY = `query($owner: String!, $name: String!, $branch: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: [OPEN], headRefName: $branch, first: 10) {
+      nodes { headRefName url }
+    }
+  }
+}`;
+
+const hasNextLink = (headers: Headers): boolean =>
+    /;\s*rel\s*=\s*(?:"[^"]*\bnext\b[^"]*"|next\b)/i.test(headers.get('link') ?? '');
+
 /**
  * A GitHub read's error as GitHub meant it: AccessLost when it refused the signed-in account (excluding HTTP 403 rate
  * limits, which stay failed reads), NotFound for a PR it can't resolve, or as it is. A repository it can't resolve may
@@ -1164,7 +1175,7 @@ export async function findIssues(
     query: string,
     limit: number,
     run?: (args: string[]) => Promise<string>,
-    client?: Pick<GitHubHttpClient, 'get'>,
+    client?: Pick<GitHubHttpClient, 'get' | 'getWithHeaders'>,
 ): Promise<TicketMatch[]> {
     const words = query.trim();
 
@@ -1230,7 +1241,7 @@ export async function findIssues(
 
     for (let page = 1; page <= MAX_PAGES; page++) {
         const pageParam = page > 1 ? `&page=${page}` : '';
-        const items = await http.get<
+        const { body: items, headers } = await http.getWithHeaders<
             { number: number; title: string; html_url?: string; url?: string; pull_request?: unknown }[]
         >(`repos/${repo}/issues?state=open&per_page=${PAGE_SIZE}${pageParam}`);
 
@@ -1243,9 +1254,18 @@ export async function findIssues(
         }
 
         if (items.length < PAGE_SIZE) return matches;
+
+        if (page === MAX_PAGES) {
+            if (hasNextLink(headers))
+                throw new Error(
+                    `${repo} has more than ${PAGE_SIZE * MAX_PAGES} open issues and PRs to list; narrow your search.`,
+                );
+
+            return matches;
+        }
     }
 
-    throw new Error(`${repo} has more than ${PAGE_SIZE * MAX_PAGES} open issues and PRs to list; narrow your search.`);
+    return matches;
 }
 
 /** An open issue's title, body and kind; null when `repo` has no issue `number` or it is closed. */
@@ -1354,7 +1374,7 @@ export async function openPrByHead(
     repo: string,
     branch: string,
     run?: (args: string[]) => Promise<string>,
-    client?: Pick<GitHubHttpClient, 'get'>,
+    client?: Pick<GitHubHttpClient, 'get' | 'graphql'>,
 ): Promise<string | null> {
     if (run && !client) {
         const prs = JSON.parse(
@@ -1364,7 +1384,7 @@ export async function openPrByHead(
         return prs.find((pr) => pr.headRefName === branch)?.url ?? null;
     }
 
-    const [owner] = repo.split('/');
+    const [owner, name] = repo.split('/');
     const http = client ?? boardGitHubHttpClient;
     const path = `repos/${repo}/pulls?state=open&head=${encodeURIComponent(owner!)}:${encodeURIComponent(branch)}`;
     const prs = await http.get<{ head?: { ref?: string }; html_url?: string; url?: string }[]>(path);
@@ -1372,20 +1392,13 @@ export async function openPrByHead(
 
     if (match) return match.html_url ?? match.url ?? null;
 
-    // Owner-qualified head lookups miss open PRs from forks; fall back to open PRs on the repo before concluding none exist.
-    for (let page = 1; page <= MAX_PAGES; page++) {
-        const pageParam = page > 1 ? `&page=${page}` : '';
-        const pagePrs = await http.get<{ head?: { ref?: string }; html_url?: string; url?: string }[]>(
-            `repos/${repo}/pulls?state=open&per_page=${PAGE_SIZE}${pageParam}`,
-        );
-        const forkMatch = pagePrs.find((pr) => pr.head?.ref === branch);
+    // Owner-qualified REST head lookups miss open PRs from forks; check exact headRefName once via GraphQL.
+    const result = await http.graphql<{
+        data?: { repository?: { pullRequests?: { nodes?: { headRefName?: string; url?: string }[] } } | null };
+    }>(OPEN_PR_BY_HEAD_QUERY, { owner: owner!, name: name!, branch });
+    const forkMatch = result.data?.repository?.pullRequests?.nodes?.find((pr) => pr.headRefName === branch);
 
-        if (forkMatch) return forkMatch.html_url ?? forkMatch.url ?? null;
-
-        if (pagePrs.length < PAGE_SIZE) return null;
-    }
-
-    return null;
+    return forkMatch?.url ?? null;
 }
 
 /** Caller verifies ownership, default branch, live work, open PRs and write access before deletion. */

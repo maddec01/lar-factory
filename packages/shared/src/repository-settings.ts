@@ -146,7 +146,7 @@ function setupOf(repo: string, local: LocalSettings, connections: string[] = [])
         labels: pick('labels') ?? [],
         domainDocs,
         skills: pick('skills') ?? [],
-        buildMethod: pick('buildMethod') ?? 'tdd',
+        buildMethod: pick('buildMethod') ?? 'prove-it',
         createIssuesFromAddItem: pick('createIssuesFromAddItem') ?? true,
         createIssuesFromRetro: pick('createIssuesFromRetro') ?? true,
         writeRefinedSpec: pick('writeRefinedSpec') ?? true,

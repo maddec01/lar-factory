@@ -2,7 +2,7 @@ import type { OnboardingChoices } from '@lar-factory/shared';
 import { expect, test, vi } from 'vite-plus/test';
 
 import { detection, dialog, empty, openOnboarding, posted, project, serve } from '@/test/OnboardingTest';
-import { $, mountPage, settle, text } from '@/test/PageTest';
+import { $, fetchMock, mountPage, settle, text } from '@/test/PageTest';
 
 const button = (label: string) =>
     [...dialog()!.querySelectorAll<HTMLButtonElement>('[data-slot="modal-footer"] button')].find(
@@ -40,6 +40,7 @@ test('onboarding starts issue defaults on and sends individual choices', async (
         createIssuesFromAddItem: true,
         createIssuesFromRetro: false,
         writeRefinedSpec: true,
+        buildMethod: 'prove-it',
     });
 });
 
@@ -167,4 +168,59 @@ test('a run kept on the old vocabulary step resumes on the first step with its d
     await settle(() => button('Next').click());
     await settle(() => button('Next').click());
     expect(text(kindRow('bug'))).toContain('triage (new)');
+});
+
+test('onboarding preselects Prove it with both explanations visible and saves a chosen method', async () => {
+    const repo = 'team/app';
+    const buildMethodRow = () => dialog()!.querySelector<HTMLElement>('[data-setting="buildMethod"]')!;
+    const option = (value: 'prove-it' | 'tdd') => buildMethodRow().querySelector(`[data-choice="${value}"]`)!;
+    const radio = (value: 'prove-it' | 'tdd') => option(value).querySelector<HTMLInputElement>('input[type="radio"]')!;
+
+    await openOnboarding([project('app', { repo })], {
+        '/api/onboarding/detect': { detection: detection({ repo }) },
+        '/api/onboarding/setup': { error: null },
+    });
+    await pick('app');
+    expect(
+        text(option('prove-it'))
+            .replace(/Prove it|Recommended/g, '')
+            .trim().length,
+    ).toBeGreaterThan(0);
+    expect(text(option('tdd')).replace('TDD', '').trim().length).toBeGreaterThan(0);
+    expect(radio('prove-it').checked).toBe(true);
+    expect(radio('tdd').checked).toBe(false);
+    await settle(() => radio('tdd').click());
+    expect(radio('tdd').checked).toBe(true);
+    await settle(() => button('Add project').click());
+    expect(posted('/api/onboarding/setup')[0]).toMatchObject({ buildMethod: 'tdd' });
+});
+
+test('editing Build method while Add project is saving is blocked and does not stall completion', async () => {
+    const repo = 'team/app';
+
+    await openOnboarding([project('app', { repo })], {
+        '/api/onboarding/detect': { detection: detection({ repo }) },
+    });
+    await pick('app');
+
+    const setup = Promise.withResolvers<Response>();
+    const baseFetch = fetchMock.getMockImplementation()!;
+
+    fetchMock.mockImplementation((url: string) => (url === '/api/onboarding/setup' ? setup.promise : baseFetch(url)));
+
+    const radio = (value: 'prove-it' | 'tdd') =>
+        dialog()!.querySelector<HTMLInputElement>(
+            `[data-setting="buildMethod"] [data-choice="${value}"] input[type="radio"]`,
+        )!;
+
+    await settle(() => button('Add project').click());
+    expect(radio('tdd').matches(':disabled')).toBe(true);
+
+    const { useWizardStore } = await import('./WizardStore');
+
+    useWizardStore.getState().choose({ buildMethod: 'tdd' });
+    expect(radio('prove-it').checked).toBe(true);
+
+    await settle(() => setup.resolve(Response.json({ error: null })));
+    expect(button('Go to the board')).toBeTruthy();
 });

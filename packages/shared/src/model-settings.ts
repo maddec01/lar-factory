@@ -186,6 +186,7 @@ export interface OnboardingChoices {
     role?: string;
     domainDocs?: DomainDocLocation;
     skills?: string[];
+    buildMethod?: BuildMethod;
     /** The other onboarded repositories ticked in the Connections step. */
     connections?: string[];
 }
@@ -272,4 +273,5 @@ export interface LocalSetupAnswers {
     itemSource: RepositoryItemSource;
     domainDocs: DomainDocLocation;
     skills: string[];
+    buildMethod?: BuildMethod;
 }

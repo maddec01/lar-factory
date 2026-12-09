@@ -109,18 +109,39 @@ test("a change check lists the issues and PRs updated since, and can't tell once
     assert.equal(requests[1]!.ifNoneMatch, 'W/"1"', 'the next check sends the last ETag');
 });
 
-test('Abandon closes an issue as not planned and reports close failures', async () => {
-    const gh = fakeGh();
+test('Abandon closes an issue as not planned via GitHubHttpClient and reports close failures', async () => {
+    const requests: { method?: string; url: string; body?: unknown }[] = [];
+    const client = createGitHubHttpClient({
+        env: { GH_TOKEN: 'test-token' },
+        fetch: async (input, init) => {
+            const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
 
-    assert.equal(await repoIssues(REPO, gh.run).abandon(item(['List'])), null);
-    assert.deepEqual(gh.calls, [['issue', 'close', '7', '-R', REPO, '--reason', 'not planned']]);
+            requests.push({
+                method: init?.method,
+                url,
+                ...(typeof init?.body === 'string' && { body: JSON.parse(init.body) as unknown }),
+            });
 
-    const failed = fakeGh(() => {
-        throw new Error('GitHub unavailable');
+            return new Response(JSON.stringify({ number: 7, state: 'closed' }), { status: 200 });
+        },
     });
 
-    assert.equal(
-        await repoIssues(REPO, failed.run).abandon(item(['Queued'])),
-        'Could not abandon #7. GitHub unavailable',
+    assert.equal(await repoIssues(REPO, undefined, client).abandon(item(['List'])), null);
+    assert.deepEqual(requests, [
+        {
+            method: 'PATCH',
+            url: `https://api.github.com/repos/${REPO}/issues/7`,
+            body: { state: 'closed', state_reason: 'not_planned' },
+        },
+    ]);
+
+    const failedClient = createGitHubHttpClient({
+        env: { GH_TOKEN: 'test-token' },
+        fetch: async () => new Response(JSON.stringify({ message: 'GitHub unavailable' }), { status: 502 }),
+    });
+
+    assert.match(
+        (await repoIssues(REPO, undefined, failedClient).abandon(item(['Queued']))) ?? '',
+        /^Could not abandon #7\..*GitHub unavailable/,
     );
 });

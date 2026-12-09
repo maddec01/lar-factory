@@ -1,7 +1,7 @@
 import { type LinkedPr, type MergeMethod } from '@lar-factory/shared';
 
 import type { MergeProvider } from '../config/pr-merge.ts';
-import { boardGitHubHttpClient, gh, graphql, type GitHubHttpClient } from './github.ts';
+import { boardGitHubHttpClient, graphql, type GitHubHttpClient } from './github.ts';
 
 interface MergePr {
     id: string;
@@ -37,7 +37,6 @@ export function githubMerge(
     run?: (args: string[]) => Promise<string>,
     httpClient?: Pick<GitHubHttpClient, 'getPages' | 'graphql'>,
 ): MergeProvider {
-    const restRun = run ?? gh;
     const graphqlOptions = httpClient ? { client: httpClient } : undefined;
 
     return {
@@ -215,7 +214,6 @@ export function githubMerge(
 
             if (!data?.repository?.pullRequest?.id) throw new Error('GitHub PR identity is unavailable.');
 
-            // Keep the write mutation on `gh` rather than routing mutations through the read HTTP client.
             await graphql(
                 `
                     mutation ($id: ID!, $head: GitObjectID!, $method: PullRequestMergeMethod!) {
@@ -227,7 +225,8 @@ export function githubMerge(
                     }
                 `,
                 { id: data.repository.pullRequest.id, head: revision, method: method.toUpperCase() },
-                restRun,
+                httpClient ? undefined : run,
+                graphqlOptions,
             );
         },
     };

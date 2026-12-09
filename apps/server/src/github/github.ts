@@ -31,9 +31,6 @@ import {
     setDefaultGitHubHttpClient,
     structureProvider,
 } from '@lar-factory/work-records/tracker-sync';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 
 import { AccessLost, NotFound, type TicketObservation } from '../items/item-source.ts';
 import { loopTrace } from '../startup/loop-trace.ts';
@@ -281,33 +278,8 @@ export async function ghQuotaLow(client: Pick<GitHubHttpClient, 'get'> = rawGitH
     );
 }
 
-/** gh's cooldown: once GitHub answers with a rate limit, every gh call fails at once until the limit resets. */
+/** gh's cooldown: once GitHub answers with a rate limit, every GitHub call fails at once until the limit resets. */
 export const ghCooldown = createCooldown('gh', ghReset);
-
-export async function gh(args: string[], input?: string, cools = true): Promise<string> {
-    const command = toolCommand('gh');
-
-    if (!command) throw new Error(`${missingTool('gh')}. Install it with \`brew install gh\` or set GH_PATH.`);
-
-    if (cools) ghCooldown.check();
-
-    const result = await runTool(command.file, args, {
-        env: command.env,
-        input,
-        timeout: 30_000,
-        maxBuffer: 32 * 1024 * 1024,
-    });
-
-    if (result.code !== 0) {
-        if (cools) await ghCooldown.failed(result.stderr || result.detail);
-
-        throw new Error(`gh ${args.slice(0, 2).join(' ')} failed: ${result.detail}`);
-    }
-
-    if (cools) ghCooldown.succeeded();
-
-    return result.stdout;
-}
 
 export async function graphql<T>(
     query: string,
@@ -935,32 +907,30 @@ export async function fetchRepoIssues(repo: string, now = Date.now(), { searchRa
 /** An error's message, for a write's error text. */
 export const message = (err: unknown) => (err instanceof Error ? err.message : 'GitHub request failed.');
 
-/** Replaces an issue's body, written to a file for gh's --body-file. */
+/** Replaces an issue's body. */
 export async function editIssueBody(
     repo: string,
     number: number,
     body: string,
-    run: (args: string[]) => Promise<string> = gh,
+    client?: Pick<GitHubHttpClient, 'patch'>,
 ): Promise<void> {
-    const dir = await mkdtemp(join(tmpdir(), 'lar-body-'));
-
-    try {
-        const file = join(dir, 'body.md');
-
-        await writeFile(file, body);
-        await run(['issue', 'edit', String(number), '-R', repo, '--body-file', file]);
-    } finally {
-        await rm(dir, { recursive: true, force: true });
-    }
+    await (client ?? boardGitHubHttpClient).patch(`repos/${repo}/issues/${number}`, { body });
 }
 
-/** A PR's REST path, `repos/<owner>/<repo>/pulls/<n>`, from its URL. */
-function pullPath(url: string): string {
+/** Parses a GitHub PR URL into `{ repo, number }`. */
+function parsePullUrl(url: string): { repo: string; number: number } {
     const match = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)$/.exec(url);
 
     if (!match) throw new Error(`Not a pull request URL: ${url}`);
 
-    return `repos/${match[1]}/pulls/${match[2]}`;
+    return { repo: match[1]!, number: Number(match[2]!) };
+}
+
+/** A PR's REST path, `repos/<owner>/<repo>/pulls/<n>`, from its URL. */
+function pullPath(url: string): string {
+    const { repo, number } = parsePullUrl(url);
+
+    return `repos/${repo}/pulls/${number}`;
 }
 
 /** A PR's description as it is now, by the PR's URL; empty when it has none. */
@@ -1081,14 +1051,34 @@ export async function branchExists(
     return (await branchHead(repo, branch, run, client)) !== null;
 }
 
+const RATE_LIMIT_TEXT = /rate limit|too many requests|abuse detection/i;
+
+const PR_STATE_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) { state }
+  }
+}`;
+
+const OBSERVE_ISSUE_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $number) {
+      state
+      assignees(first: 20) { nodes { login } }
+    }
+  }
+}`;
+
 /**
- * A gh read's error as GitHub meant it: AccessLost when it refused the signed-in account, NotFound for a PR it can't
- * resolve, or as it is. A repository it can't resolve may be deleted or hidden, so that error stays as it is.
+ * A GitHub read's error as GitHub meant it: AccessLost when it refused the signed-in account (excluding HTTP 403 rate
+ * limits, which stay failed reads), NotFound for a PR it can't resolve, or as it is. A repository it can't resolve may
+ * be deleted or hidden, so that error stays as it is.
  */
 function refusalOf(err: unknown): unknown {
     const text = message(err);
 
-    if (/HTTP 40[13]\b|Resource not accessible|SAML enforcement/i.test(text)) return new AccessLost(text);
+    if (/HTTP 401\b|Resource not accessible|SAML enforcement/i.test(text)) return new AccessLost(text);
+
+    if (/HTTP 403\b/i.test(text) && !RATE_LIMIT_TEXT.test(text)) return new AccessLost(text);
 
     if (/Could not resolve to a PullRequest/i.test(text)) return new NotFound(text);
 
@@ -1098,18 +1088,32 @@ function refusalOf(err: unknown): unknown {
 /** Whether a PR, by its URL, is open, merged or closed without merging. Throws NotFound or AccessLost when GitHub says so. */
 export async function prState(
     url: string,
-    run: (args: string[]) => Promise<string> = gh,
+    run?: (args: string[]) => Promise<string>,
+    options?: {
+        client?: Pick<GitHubHttpClient, 'graphql'>;
+        cooldown?: Cooldown;
+    },
 ): Promise<'OPEN' | 'MERGED' | 'CLOSED'> {
-    let state: string;
+    let state: string | undefined;
 
     try {
-        state = (await run(['pr', 'view', url, '--json', 'state', '--jq', '.state'])).trim();
+        if (run && !options?.client) {
+            state = (await run(['pr', 'view', url, '--json', 'state', '--jq', '.state'])).trim();
+        } else {
+            const { repo, number } = parsePullUrl(url);
+            const [owner, name] = repo.split('/');
+            const result = await graphql<{
+                data?: { repository?: { pullRequest?: { state?: string } | null } | null };
+            }>(PR_STATE_QUERY, { owner: owner!, name: name!, number }, undefined, options);
+
+            state = result.data?.repository?.pullRequest?.state?.trim();
+        }
     } catch (err) {
         throw refusalOf(err);
     }
 
     if (state !== 'OPEN' && state !== 'MERGED' && state !== 'CLOSED')
-        throw new Error(`gh pr view sent no PR state for ${url}: ${state}`);
+        throw new Error(`GitHub returned no PR state for ${url}: ${state ?? ''}`);
 
     return state;
 }
@@ -1118,20 +1122,33 @@ export async function prState(
 export async function closePr(
     url: string,
     comment: string,
-    run: (args: string[]) => Promise<string> = gh,
+    _run?: (args: string[]) => Promise<string>,
+    client?: Pick<GitHubHttpClient, 'post' | 'patch'>,
 ): Promise<void> {
-    await run(['pr', 'close', url, '--comment', comment]);
+    const { repo, number } = parsePullUrl(url);
+    const http = client ?? boardGitHubHttpClient;
+
+    if (comment.trim()) await http.post(`repos/${repo}/issues/${number}/comments`, { body: comment });
+
+    await http.patch(`repos/${repo}/pulls/${number}`, { state: 'closed' });
 }
 
 /** Reopens a PR, by its URL, that closed without merging. */
-export async function reopenPr(url: string, run: (args: string[]) => Promise<string> = gh): Promise<void> {
-    await run(['pr', 'reopen', url]);
+export async function reopenPr(
+    url: string,
+    _run?: (args: string[]) => Promise<string>,
+    client?: Pick<GitHubHttpClient, 'patch'>,
+): Promise<void> {
+    await (client ?? boardGitHubHttpClient).patch(pullPath(url), { state: 'open' });
 }
 
 /** Closes an issue as not planned; returns the error, or null when GitHub accepted it. */
-export async function abandonIssue(item: Item, run: (args: string[]) => Promise<string> = gh): Promise<string | null> {
+export async function abandonIssue(item: Item, client?: Pick<GitHubHttpClient, 'patch'>): Promise<string | null> {
     try {
-        await run(['issue', 'close', String(item.number), '-R', item.repo!, '--reason', 'not planned']);
+        await (client ?? boardGitHubHttpClient).patch(`repos/${item.repo!}/issues/${item.number}`, {
+            state: 'closed',
+            state_reason: 'not_planned',
+        });
 
         return null;
     } catch (err) {
@@ -1139,31 +1156,75 @@ export async function abandonIssue(item: Item, run: (args: string[]) => Promise<
     }
 }
 
-/** The open issues of `repo` whose words match `query`, as gh's issue search finds them, or the latest open ones for no words. */
+/** The open issues of `repo` whose words match `query`, as GitHub's issue search finds them, or the latest open ones for no words. */
 export async function findIssues(
     repo: string,
     query: string,
     limit: number,
-    run: (args: string[]) => Promise<string> = gh,
+    run?: (args: string[]) => Promise<string>,
+    client?: Pick<GitHubHttpClient, 'get'>,
 ): Promise<TicketMatch[]> {
     const words = query.trim();
-    const issues = JSON.parse(
-        await run([
-            'issue',
-            'list',
-            '-R',
-            repo,
-            '--state',
-            'open',
-            '--limit',
-            String(limit),
-            '--json',
-            'number,title,url',
-            ...(words ? ['--search', words] : []),
-        ]),
-    ) as TicketMatch[];
 
-    return issues.map(({ number, title, url }) => ({ number, title, url }));
+    if (run && !client) {
+        const issues = JSON.parse(
+            await run([
+                'issue',
+                'list',
+                '-R',
+                repo,
+                '--state',
+                'open',
+                '--limit',
+                String(limit),
+                '--json',
+                'number,title,url',
+                ...(words ? ['--search', words] : []),
+            ]),
+        ) as TicketMatch[];
+
+        return issues.map(({ number, title, url }) => ({ number, title, url }));
+    }
+
+    if (limit <= 0) return [];
+
+    const http = client ?? boardGitHubHttpClient;
+
+    if (words) {
+        const perPage = Math.min(SEARCH_PAGE_SIZE, limit);
+        const searchQuery = `repo:${repo} is:issue is:open ${words}`;
+        const result = await http.get<{
+            items: { number: number; title: string; html_url?: string; url?: string }[];
+        }>(`search/issues?q=${encodeURIComponent(searchQuery)}&per_page=${perPage}`);
+
+        return result.items.slice(0, limit).map(({ number, title, html_url, url }) => ({
+            number,
+            title,
+            url: html_url ?? url ?? '',
+        }));
+    }
+
+    const perPage = Math.min(PAGE_SIZE, limit);
+    const matches: TicketMatch[] = [];
+
+    for (let page = 1; page <= MAX_PAGES && matches.length < limit; page++) {
+        const pageParam = page > 1 ? `&page=${page}` : '';
+        const items = await http.get<
+            { number: number; title: string; html_url?: string; url?: string; pull_request?: unknown }[]
+        >(`repos/${repo}/issues?state=open&per_page=${perPage}${pageParam}`);
+
+        for (const item of items) {
+            if ('pull_request' in item && item.pull_request !== undefined) continue;
+
+            matches.push({ number: item.number, title: item.title, url: item.html_url ?? item.url ?? '' });
+
+            if (matches.length >= limit) break;
+        }
+
+        if (items.length < perPage) break;
+    }
+
+    return matches;
 }
 
 /** An open issue's title, body and kind; null when `repo` has no issue `number` or it is closed. */
@@ -1222,14 +1283,34 @@ export async function readIssue(
 export async function observeIssue(
     repo: string,
     number: number,
-    run: (args: string[]) => Promise<string> = gh,
+    run?: (args: string[]) => Promise<string>,
+    options?: {
+        client?: Pick<GitHubHttpClient, 'graphql'>;
+        cooldown?: Cooldown;
+    },
 ): Promise<TicketObservation> {
     let issue: { state: string; assignees: { login: string }[] };
 
     try {
-        issue = JSON.parse(await run(['issue', 'view', String(number), '-R', repo, '--json', 'state,assignees']));
+        if (run && !options?.client) {
+            issue = JSON.parse(await run(['issue', 'view', String(number), '-R', repo, '--json', 'state,assignees']));
+        } else {
+            const [owner, name] = repo.split('/');
+            const result = await graphql<{
+                data?: {
+                    repository?: {
+                        issue?: { state: string; assignees?: { nodes: { login: string }[] } } | null;
+                    } | null;
+                };
+            }>(OBSERVE_ISSUE_QUERY, { owner: owner!, name: name!, number }, undefined, options);
+            const raw = result.data?.repository?.issue;
+
+            if (!raw) throw new Error(`GitHub returned no issue for ${repo}#${number}.`);
+
+            issue = { state: raw.state, assignees: raw.assignees?.nodes ?? [] };
+        }
     } catch (err) {
-        if (/Could not resolve to an issue/.test(message(err))) return { state: 'not-found' };
+        if (/Could not resolve to an issue/i.test(message(err))) return { state: 'not-found' };
 
         throw refusalOf(err);
     }
@@ -1237,7 +1318,7 @@ export async function observeIssue(
     return issueObservation(issue);
 }
 
-/** What an issue's state and assignees, as gh or the REST API return them, show a work record. */
+/** What an issue's state and assignees, as GraphQL or the REST API return them, show a work record. */
 export function issueObservation(issue: { state: string; assignees: { login: string }[] }): TicketObservation {
     const assignee = issue.assignees
         .map((a) => a.login)
@@ -1251,13 +1332,25 @@ export function issueObservation(issue: { state: string; assignees: { login: str
 export async function openPrByHead(
     repo: string,
     branch: string,
-    run: (args: string[]) => Promise<string> = gh,
+    run?: (args: string[]) => Promise<string>,
+    client?: Pick<GitHubHttpClient, 'get'>,
 ): Promise<string | null> {
-    const prs = JSON.parse(
-        await run(['pr', 'list', '--repo', repo, '--state', 'open', '--head', branch, '--json', 'headRefName,url']),
-    ) as { headRefName: string; url: string }[];
+    if (run && !client) {
+        const prs = JSON.parse(
+            await run(['pr', 'list', '--repo', repo, '--state', 'open', '--head', branch, '--json', 'headRefName,url']),
+        ) as { headRefName: string; url: string }[];
 
-    return prs.find((pr) => pr.headRefName === branch)?.url ?? null;
+        return prs.find((pr) => pr.headRefName === branch)?.url ?? null;
+    }
+
+    const [owner] = repo.split('/');
+    const path = `repos/${repo}/pulls?state=open&head=${encodeURIComponent(owner!)}:${encodeURIComponent(branch)}`;
+    const prs = await (client ?? boardGitHubHttpClient).get<
+        { head?: { ref?: string }; html_url?: string; url?: string }[]
+    >(path);
+    const match = prs.find((pr) => pr.head?.ref === branch);
+
+    return match ? (match.html_url ?? match.url ?? null) : null;
 }
 
 /** Caller verifies ownership, default branch, live work, open PRs and write access before deletion. */

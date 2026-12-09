@@ -47,7 +47,7 @@ function editingHome(t: TestContext, allowed = true): Record<string, string> {
     return { HOME: home };
 }
 
-test("saving a GitHub issue's description edits its body with gh, and its details then read the new text", async (t) => {
+test("saving a GitHub issue's description patches its body through GitHubHttpClient, and its details then read the new text", async (t) => {
     const board = await startBoard(
         t,
         { items: [boardIssue(12, 'List')], details: { I_12: issueNode } },
@@ -63,8 +63,14 @@ test("saving a GitHub issue's description edits its body with gh, and its detail
 
     assert.deepEqual([response.status, await response.json()], [200, { error: null }]);
     assert.ok(
-        (await board.calls()).some((args) => args[0] === 'issue' && args[1] === 'edit' && args.includes('--body-file')),
+        (await board.httpCalls()).some(
+            ([kind, url, rawBody]) =>
+                kind === 'http-patch' &&
+                url === 'https://api.github.com/repos/maddec01/lar-factory/issues/12' &&
+                rawBody === JSON.stringify({ body: '- a\n- b' }),
+        ),
     );
+    assert.ok(!(await board.calls()).some((args) => args[0] === 'issue' && args[1] === 'edit'));
 
     const read = await details(board, `?itemId=${board.id(12)}`);
 

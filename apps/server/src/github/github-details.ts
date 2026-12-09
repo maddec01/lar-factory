@@ -5,7 +5,7 @@ import type { IssueRef, Item, ItemComment, ItemCommentsPage, ItemDetails } from 
 
 import type { Refused } from '../config/editable-repository.ts';
 import { skipEmptyCommentPages } from '../item-details/comment-pages.ts';
-import { editIssueBody, readIssue, graphql, message } from './github.ts';
+import { editIssueBody, readIssue, graphql, message, type GitHubHttpClient } from './github.ts';
 
 /** Comments read per open; older ones are paged by their cursor. */
 const COMMENT_LIMIT = 10;
@@ -177,17 +177,17 @@ async function readGithubCommentPage(
     return commentPage(node.comments);
 }
 
-/** Saves `body` as the issue's markdown body. Returns null, or the refusal: 403 when GitHub refuses the edit, else 502 with gh's message. */
+/** Saves `body` as the issue's markdown body. Returns null, or the refusal: 403 when GitHub refuses the edit, else 502 with the error message. */
 export async function saveGithubDescription(
     item: Item,
     body: string,
-    run?: (args: string[]) => Promise<string>,
+    client?: Pick<GitHubHttpClient, 'get' | 'patch'>,
 ): Promise<Refused | null> {
     if (!item.repo || item.number === null) return { status: 404, error: 'That item is not a GitHub issue.' };
 
     try {
         if (item.tracker) {
-            const current = await readIssue(item.repo, item.number, run);
+            const current = await readIssue(item.repo, item.number, undefined, client);
 
             if (!current?.tracker)
                 return {
@@ -198,7 +198,7 @@ export async function saveGithubDescription(
             body = writeTrackerStructure(body, current.tracker);
         }
 
-        await editIssueBody(item.repo, item.number, body, run);
+        await editIssueBody(item.repo, item.number, body, client);
 
         return null;
     } catch (err) {

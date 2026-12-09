@@ -1,3 +1,4 @@
+import type { Item } from '@lar-factory/shared';
 import { getDefaultGitHubHttpClient } from '@lar-factory/shared/github-http';
 import { createGitHubHttpClient } from '@lar-factory/work-records/github-http';
 import { structureProvider } from '@lar-factory/work-records/tracker-sync';
@@ -7,22 +8,31 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, test, vi } from 'vite-plus/test';
 
+import { AccessLost, NotFound } from '../items/item-source.ts';
 import { createCooldown } from '../tools/cooldown.ts';
 import { lookUpTools, probeGh } from '../tools/tools.ts';
 import {
+    abandonIssue,
     boardGitHubHttpClient,
     branchExists,
     checkIssueListAccess,
+    closePr,
     commitTree,
     defaultBranchHead,
+    editIssueBody,
+    findIssues,
     getIfChanged,
     ghCooldown,
     ghQuotaLow,
     graphql,
     invalidateGitHubAuthCache,
+    observeIssue,
+    openPrByHead,
+    prState,
     readIssue,
     readPrBody,
     readPrProgressBatch,
+    reopenPr,
     repositoryAccess,
 } from './github.ts';
 import { repoIssues } from './repo-issues.ts';
@@ -489,4 +499,313 @@ test('server REST helpers use GitHubHttpClient and preserve 404 and error semant
     await assert.rejects(readIssue('o/r', 99, undefined, client), /HTTP 404/);
     await assert.rejects(readIssue('o/r', 100, undefined, client), /HTTP 500/);
     assert.ok(urls.every((url) => url.startsWith('https://api.github.com/')));
+});
+
+test('issue and PR mutations route through GitHubHttpClient pinned to api.github.com without spawning gh', async () => {
+    vi.stubEnv('GH_HOST', 'ghe.example.com');
+
+    const requests: { method?: string; url: string; body?: unknown }[] = [];
+    let nextStatus = 200;
+    let nextResponse: unknown = { ok: true };
+    const client = createGitHubHttpClient({
+        env: { GH_TOKEN: 'test-token' },
+        fetch: async (input, init) => {
+            const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+
+            requests.push({
+                method: init?.method,
+                url,
+                ...(typeof init?.body === 'string' && { body: JSON.parse(init.body) as unknown }),
+            });
+
+            return new Response(JSON.stringify(nextResponse), { status: nextStatus });
+        },
+    });
+
+    await editIssueBody('o/r', 11, 'Updated body', client);
+    await closePr('https://github.com/o/r/pull/12', 'Superseded', undefined, client);
+    await closePr('https://github.com/o/r/pull/13', '', undefined, client);
+    await reopenPr('https://github.com/o/r/pull/12', undefined, client);
+    assert.equal(await abandonIssue({ repo: 'o/r', number: 14 } as Item, client), null);
+
+    nextStatus = 403;
+    nextResponse = { message: 'Must have write access' };
+    assert.match(
+        (await abandonIssue({ repo: 'o/r', number: 15 } as Item, client)) ?? '',
+        /^Could not abandon #15\..*HTTP 403.*Must have write access/,
+    );
+
+    assert.deepEqual(requests, [
+        { method: 'PATCH', url: 'https://api.github.com/repos/o/r/issues/11', body: { body: 'Updated body' } },
+        { method: 'POST', url: 'https://api.github.com/repos/o/r/issues/12/comments', body: { body: 'Superseded' } },
+        { method: 'PATCH', url: 'https://api.github.com/repos/o/r/pulls/12', body: { state: 'closed' } },
+        { method: 'PATCH', url: 'https://api.github.com/repos/o/r/pulls/13', body: { state: 'closed' } },
+        { method: 'PATCH', url: 'https://api.github.com/repos/o/r/pulls/12', body: { state: 'open' } },
+        {
+            method: 'PATCH',
+            url: 'https://api.github.com/repos/o/r/issues/14',
+            body: { state: 'closed', state_reason: 'not_planned' },
+        },
+        {
+            method: 'PATCH',
+            url: 'https://api.github.com/repos/o/r/issues/15',
+            body: { state: 'closed', state_reason: 'not_planned' },
+        },
+    ]);
+});
+
+test('prState and observeIssue use GitHubHttpClient GraphQL with NotFound, AccessLost, and 403 rate-limit cooldown semantics', async () => {
+    const respond = (status: number, body: unknown, headers?: Record<string, string>) =>
+        createGitHubHttpClient({
+            env: { GH_TOKEN: 'test-token' },
+            fetch: async (input) => {
+                const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+
+                assert.equal(url, 'https://api.github.com/graphql');
+
+                return new Response(JSON.stringify(body), { status, headers });
+            },
+        });
+
+    assert.equal(
+        await prState('https://github.com/o/r/pull/7', undefined, {
+            client: respond(200, { data: { repository: { pullRequest: { state: 'MERGED' } } } }),
+            cooldown: createCooldown('gh'),
+        }),
+        'MERGED',
+    );
+    await assert.rejects(
+        prState('https://github.com/o/r/pull/9', undefined, {
+            client: respond(200, {
+                data: { repository: { pullRequest: null } },
+                errors: [{ type: 'NOT_FOUND', message: 'Could not resolve to a PullRequest with the number of 9.' }],
+            }),
+            cooldown: createCooldown('gh'),
+        }),
+        (err) => err instanceof NotFound,
+    );
+    await assert.rejects(
+        prState('https://github.com/o/r/pull/9', undefined, {
+            client: respond(200, {
+                data: { repository: null },
+                errors: [{ type: 'NOT_FOUND', message: "Could not resolve to a Repository with the name 'o/r'." }],
+            }),
+            cooldown: createCooldown('gh'),
+        }),
+        (err) => !(err instanceof NotFound) && !(err instanceof AccessLost),
+    );
+    await assert.rejects(
+        prState('https://github.com/o/r/pull/9', undefined, {
+            client: respond(403, { message: 'Resource not accessible by personal access token' }),
+            cooldown: createCooldown('gh'),
+        }),
+        (err) => err instanceof AccessLost,
+    );
+
+    const prRateCooldown = createCooldown('gh', async () => Date.now() + 60_000);
+
+    await assert.rejects(
+        prState('https://github.com/o/r/pull/9', undefined, {
+            client: respond(403, { message: 'Forbidden' }, { 'x-ratelimit-remaining': '0' }),
+            cooldown: prRateCooldown,
+        }),
+        (err) => !(err instanceof AccessLost) && /rate limit/i.test((err as Error).message),
+    );
+    assert.ok(prRateCooldown.until() > Date.now(), 'HTTP 403 primary rate limit triggers cooldown without AccessLost');
+
+    const secondaryCooldown = createCooldown('gh', async () => Date.now() + 60_000);
+
+    await assert.rejects(
+        prState('https://github.com/o/r/pull/9', undefined, {
+            client: respond(403, { message: 'You have exceeded a secondary rate limit' }),
+            cooldown: secondaryCooldown,
+        }),
+        (err) => !(err instanceof AccessLost) && /secondary rate limit/i.test((err as Error).message),
+    );
+    assert.ok(
+        secondaryCooldown.until() > Date.now(),
+        'HTTP 403 secondary rate limit triggers cooldown without AccessLost',
+    );
+
+    assert.deepEqual(
+        await observeIssue('o/r', 7, undefined, {
+            client: respond(200, {
+                data: {
+                    repository: {
+                        issue: { state: 'OPEN', assignees: { nodes: [{ login: 'zoe' }, { login: 'ana' }] } },
+                    },
+                },
+            }),
+            cooldown: createCooldown('gh'),
+        }),
+        { state: 'open', assignee: 'ana, zoe' },
+    );
+    assert.deepEqual(
+        await observeIssue('o/r', 8, undefined, {
+            client: respond(200, {
+                data: { repository: { issue: null } },
+                errors: [
+                    {
+                        type: 'NOT_FOUND',
+                        message: 'Could not resolve to an issue or pull request with the number of 8.',
+                    },
+                ],
+            }),
+            cooldown: createCooldown('gh'),
+        }),
+        { state: 'not-found' },
+    );
+    await assert.rejects(
+        observeIssue('o/r', 8, undefined, {
+            client: respond(200, {
+                data: { repository: null },
+                errors: [{ type: 'NOT_FOUND', message: "Could not resolve to a Repository with the name 'o/r'." }],
+            }),
+            cooldown: createCooldown('gh'),
+        }),
+        (err) => !(err instanceof AccessLost) && /Could not resolve to a Repository/.test((err as Error).message),
+    );
+    await assert.rejects(
+        observeIssue('o/r', 8, undefined, {
+            client: respond(401, { message: 'Bad credentials' }),
+            cooldown: createCooldown('gh'),
+        }),
+        (err) => err instanceof AccessLost,
+    );
+
+    const issueRateCooldown = createCooldown('gh', async () => Date.now() + 60_000);
+
+    await assert.rejects(
+        observeIssue('o/r', 8, undefined, {
+            client: respond(403, { message: 'Forbidden' }, { 'retry-after': '60' }),
+            cooldown: issueRateCooldown,
+        }),
+        (err) => !(err instanceof AccessLost) && /rate limit/i.test((err as Error).message),
+    );
+    assert.ok(
+        issueRateCooldown.until() > Date.now(),
+        'observeIssue HTTP 403 rate limit triggers cooldown without AccessLost',
+    );
+});
+
+test('findIssues and openPrByHead use GitHubHttpClient REST endpoints and preserve return shapes', async () => {
+    const urls: string[] = [];
+    const client = createGitHubHttpClient({
+        env: { GH_TOKEN: 'test-token' },
+        fetch: async (input) => {
+            const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+
+            urls.push(url);
+
+            if (url === 'https://api.github.com/repos/o/r/issues?state=open&per_page=2') {
+                return new Response(
+                    JSON.stringify([
+                        { number: 10, title: 'PR item', html_url: 'https://github.com/o/r/pull/10', pull_request: {} },
+                        { number: 11, title: 'First issue', html_url: 'https://github.com/o/r/issues/11' },
+                    ]),
+                    { status: 200 },
+                );
+            }
+
+            if (url === 'https://api.github.com/repos/o/r/issues?state=open&per_page=2&page=2') {
+                return new Response(
+                    JSON.stringify([
+                        { number: 12, title: 'Second issue', html_url: 'https://github.com/o/r/issues/12' },
+                        { number: 13, title: 'Third issue', html_url: 'https://github.com/o/r/issues/13' },
+                    ]),
+                    { status: 200 },
+                );
+            }
+
+            if (url.startsWith('https://api.github.com/search/issues?')) {
+                const parsed = new URL(url);
+
+                assert.equal(parsed.searchParams.get('q'), 'repo:o/r is:issue is:open login bug');
+                assert.equal(parsed.searchParams.get('per_page'), '5');
+
+                return new Response(
+                    JSON.stringify({
+                        items: [{ number: 20, title: 'Login bug', html_url: 'https://github.com/o/r/issues/20' }],
+                    }),
+                    { status: 200 },
+                );
+            }
+
+            if (url === 'https://api.github.com/repos/o/r/pulls?state=open&head=o:feat%2Fa%231') {
+                return new Response(
+                    JSON.stringify([
+                        { head: { ref: 'feat/a#1-extra' }, html_url: 'https://github.com/o/r/pull/98' },
+                        { head: { ref: 'feat/a#1' }, html_url: 'https://github.com/o/r/pull/99' },
+                    ]),
+                    { status: 200 },
+                );
+            }
+
+            if (url === 'https://api.github.com/repos/o/r/pulls?state=open&head=o:missing') {
+                return new Response(JSON.stringify([]), { status: 200 });
+            }
+
+            return new Response(JSON.stringify({ message: `Unexpected URL: ${url}` }), { status: 404 });
+        },
+    });
+
+    assert.deepEqual(await findIssues('o/r', '', 2, undefined, client), [
+        { number: 11, title: 'First issue', url: 'https://github.com/o/r/issues/11' },
+        { number: 12, title: 'Second issue', url: 'https://github.com/o/r/issues/12' },
+    ]);
+    assert.deepEqual(await findIssues('o/r', 'login bug', 5, undefined, client), [
+        { number: 20, title: 'Login bug', url: 'https://github.com/o/r/issues/20' },
+    ]);
+    assert.equal(await openPrByHead('o/r', 'feat/a#1', undefined, client), 'https://github.com/o/r/pull/99');
+    assert.equal(await openPrByHead('o/r', 'missing', undefined, client), null);
+    assert.equal(urls.length, 5);
+});
+
+test('migrated GitHubHttpClient calls refresh token once on 401 without spawning gh issue/pr subcommands', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gh-migrated-401-'));
+
+    dirs.push(dir);
+
+    const countFile = join(dir, 'count.txt');
+    const fakeGh = join(dir, 'gh.mjs');
+
+    writeFileSync(countFile, '0');
+    writeFileSync(
+        fakeGh,
+        `#!/usr/bin/env node
+import { readFileSync, writeFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+if (args[0] !== 'auth' || args[1] !== 'token') {
+    process.stderr.write('unexpected gh call: ' + args.join(' ') + '\\n');
+    process.exit(1);
+}
+const n = Number(readFileSync(${JSON.stringify(countFile)}, 'utf8'));
+writeFileSync(${JSON.stringify(countFile)}, String(n + 1));
+process.stdout.write(n === 0 ? 'stale-token\\n' : 'fresh-token\\n');
+`,
+        { mode: 0o755 },
+    );
+    await lookUpTools({ ...process.env, GH_PATH: fakeGh }, false);
+    vi.stubEnv('GH_PATH', fakeGh);
+    vi.stubEnv('GH_TOKEN', '');
+    vi.stubEnv('GITHUB_TOKEN', '');
+    invalidateGitHubAuthCache();
+
+    const seenAuth: string[] = [];
+    const client = createGitHubHttpClient({
+        env: { GH_PATH: fakeGh },
+        fetch: async (_input, init) => {
+            const auth = ((init?.headers ?? {}) as Record<string, string>).Authorization!;
+
+            seenAuth.push(auth);
+
+            if (auth === 'Bearer stale-token')
+                return new Response(JSON.stringify({ message: 'Bad credentials' }), { status: 401 });
+
+            return new Response(JSON.stringify({ number: 12, state: 'open' }), { status: 200 });
+        },
+    });
+
+    await reopenPr('https://github.com/o/r/pull/12', undefined, client);
+    assert.deepEqual(seenAuth, ['Bearer stale-token', 'Bearer fresh-token']);
 });

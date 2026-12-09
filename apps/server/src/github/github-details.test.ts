@@ -1,6 +1,6 @@
 import type { Item } from '@lar-factory/shared';
+import { createGitHubHttpClient } from '@lar-factory/work-records/github-http';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
 import { test } from 'vite-plus/test';
 
 import { readGithubItemDetails, readGithubOlderComments, saveGithubDescription } from './github-details.ts';
@@ -152,18 +152,25 @@ test('details and older pages skip managed-only history to its end without expos
 
 const issue = (number: number): Item => ({ id: `I_${number}`, repo: 'acme/api', number }) as Item;
 
-test('a saved description is the issue body, through gh issue edit --body-file', async () => {
-    const calls: { args: string[]; body: string }[] = [];
-    const run = async (args: string[]) => {
-        calls.push({ args, body: readFileSync(args[args.indexOf('--body-file') + 1]!, 'utf8') });
+test('a saved description patches the issue body through GitHubHttpClient', async () => {
+    const requests: { method?: string; url: string; body?: unknown }[] = [];
+    const client = createGitHubHttpClient({
+        env: { GH_TOKEN: 'test-token' },
+        fetch: async (input, init) => {
+            const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
 
-        return '';
-    };
+            requests.push({
+                method: init?.method,
+                url,
+                ...(typeof init?.body === 'string' && { body: JSON.parse(init.body) as unknown }),
+            });
 
-    assert.equal(await saveGithubDescription(issue(12), '- a\n- b', run), null);
-    assert.deepEqual(
-        calls.map((c) => [c.args.filter((a, i) => c.args[i - 1] !== '--body-file'), c.body]),
-        [[['issue', 'edit', '12', '-R', 'acme/api', '--body-file'], '- a\n- b']],
-    );
-    assert.ok(!existsSync(calls[0]!.args.at(-1)!), 'the body file is removed after');
+            return new Response(JSON.stringify({ number: 12 }), { status: 200 });
+        },
+    });
+
+    assert.equal(await saveGithubDescription(issue(12), '- a\n- b', client), null);
+    assert.deepEqual(requests, [
+        { method: 'PATCH', url: 'https://api.github.com/repos/acme/api/issues/12', body: { body: '- a\n- b' } },
+    ]);
 });

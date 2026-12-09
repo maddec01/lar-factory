@@ -50,6 +50,8 @@ interface FakeGhState {
     oauthScopes?: string | null;
     files?: string[];
     branches?: Record<string, string | null>;
+    prs?: Record<string, string>;
+    ticketObservations?: Record<string, { state: string; assignees: { login: string }[] }>;
     branchRules?: Record<string, unknown[]>;
     liveBodies?: Record<string, string>;
     prReadDelay?: number;
@@ -194,7 +196,35 @@ async function handleGraphql(stateFile: string, init: RequestInit | undefined): 
         });
     }
 
+    if (query.includes('repository(owner:') && query.includes('pullRequest(number:') && query.includes('state')) {
+        const owner = typeof variables.owner === 'string' ? variables.owner : '';
+        const name = typeof variables.name === 'string' ? variables.name : '';
+        const number = typeof variables.number === 'number' ? variables.number : Number(variables.number);
+        const prUrl = `https://github.com/${owner}/${name}/pull/${number}`;
+
+        return jsonResponse({ data: { repository: { pullRequest: { state: options.prs?.[prUrl] ?? 'OPEN' } } } });
+    }
+
     if (query.includes('repository(owner:') && query.includes('issue(number:')) {
+        if (query.includes('assignees')) {
+            const owner = typeof variables.owner === 'string' ? variables.owner : '';
+            const name = typeof variables.name === 'string' ? variables.name : '';
+            const number = typeof variables.number === 'number' ? variables.number : Number(variables.number);
+            const ticket = `${owner}/${name}#${number}`;
+            const obs = options.ticketObservations?.[ticket] ?? { state: 'OPEN', assignees: [] };
+
+            return jsonResponse({
+                data: {
+                    repository: {
+                        issue: {
+                            state: obs.state,
+                            assignees: { nodes: obs.assignees },
+                        },
+                    },
+                },
+            });
+        }
+
         return jsonResponse({ data: { repository: { issue: null } } });
     }
 
@@ -310,10 +340,25 @@ globalThis.fetch = async (input, init) => {
             );
         }
 
+        const issueCommentsPostMatch = /^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)\/comments$/.exec(pathname);
+
+        if (issueCommentsPostMatch && method === 'POST') {
+            if (options.fail === 'pr-close')
+                return jsonResponse({ message: 'Resource not accessible by integration' }, 403);
+
+            return jsonResponse({ id: 1, body: typeof payload.body === 'string' ? payload.body : '' }, 201);
+        }
+
         const issuePatchMatch = /^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)$/.exec(pathname);
 
         if (issuePatchMatch && method === 'PATCH') {
             if (options.fail === 'ticket-type')
+                return jsonResponse({ message: 'Resource not accessible by integration' }, 403);
+
+            if (options.fail === 'abandon' && payload.state === 'closed')
+                return jsonResponse({ message: 'Must have write access to Repository.' }, 403);
+
+            if (options.fail === 'body' && typeof payload.body === 'string')
                 return jsonResponse({ message: 'Resource not accessible by integration' }, 403);
 
             const repoIssues = loadRepoIssues(options);
@@ -324,9 +369,16 @@ globalThis.fetch = async (input, init) => {
             if (content) {
                 if (typeof payload.type === 'string') content.issueType = { name: payload.type };
 
-                if (typeof payload.body === 'string') content.body = payload.body;
+                if (typeof payload.body === 'string') {
+                    const detailsNode = options.details?.[content.id] as { body?: string } | undefined;
+
+                    if (detailsNode) detailsNode.body = payload.body;
+                    else content.body = payload.body;
+                }
 
                 if (typeof payload.title === 'string') content.title = payload.title;
+
+                if (typeof payload.state === 'string') content.state = payload.state.toUpperCase();
 
                 persist(repoIssues);
             }
@@ -341,7 +393,13 @@ globalThis.fetch = async (input, init) => {
         const pullPatchMatch = /^\/repos\/([^/]+\/[^/]+)\/pulls\/(\d+)$/.exec(pathname);
 
         if (pullPatchMatch && method === 'PATCH') {
-            if (options.prEditHold) {
+            if (payload.state === 'closed' && options.fail === 'pr-close')
+                return jsonResponse({ message: 'Resource not accessible by integration' }, 403);
+
+            if (payload.state === 'open' && options.fail === 'pr-reopen')
+                return jsonResponse({ message: 'Resource not accessible by integration' }, 403);
+
+            if (typeof payload.body === 'string' && options.prEditHold) {
                 await new Promise<void>((resolve) => {
                     const ready = () => {
                         if (existsSync(options.prEditHold!)) {
@@ -355,23 +413,32 @@ globalThis.fetch = async (input, init) => {
                 });
             }
 
-            if (options.fail === 'pr-edit') return jsonResponse({ message: 'Bad Gateway' }, 502);
+            if (typeof payload.body === 'string' && options.fail === 'pr-edit')
+                return jsonResponse({ message: 'Bad Gateway' }, 502);
 
             const prUrl = `https://github.com/${pullPatchMatch[1]!}/pull/${pullPatchMatch[2]!}`;
-            const body = typeof payload.body === 'string' ? payload.body : '';
-            const repoIssues = loadRepoIssues(options);
 
-            for (const item of Object.values(repoIssues).flat()) {
-                for (const pr of item.closedByPullRequestsReferences?.nodes ?? []) {
-                    if (pr.url === prUrl) pr.body = body;
-                }
+            if (payload.state === 'closed' || payload.state === 'open') {
+                options.prs = { ...options.prs, [prUrl]: payload.state === 'closed' ? 'CLOSED' : 'OPEN' };
             }
 
-            if (options.liveBodies?.[prUrl] !== undefined) options.liveBodies[prUrl] = body;
+            const repoIssues = loadRepoIssues(options);
+
+            if (typeof payload.body === 'string') {
+                const body = payload.body;
+
+                for (const item of Object.values(repoIssues).flat()) {
+                    for (const pr of item.closedByPullRequestsReferences?.nodes ?? []) {
+                        if (pr.url === prUrl) pr.body = body;
+                    }
+                }
+
+                if (options.liveBodies?.[prUrl] !== undefined) options.liveBodies[prUrl] = body;
+            }
 
             persist(repoIssues);
 
-            return jsonResponse({ url: prUrl, body });
+            return jsonResponse({ url: prUrl, ...(typeof payload.body === 'string' && { body: payload.body }) });
         }
 
         const repoLabelsPostMatch = /^\/repos\/([^/]+\/[^/]+)\/labels$/.exec(pathname);
@@ -459,19 +526,58 @@ globalThis.fetch = async (input, init) => {
         });
     }
 
+    if (pathname === '/search/issues') {
+        const q = parsedUrl.searchParams.get('q') ?? '';
+        const repoMatch = /repo:(\S+)/.exec(q);
+        const words = q
+            .replace(/repo:\S+|is:\S+/g, '')
+            .trim()
+            .toLowerCase()
+            .split(/\s+/)
+            .filter(Boolean);
+        const repoIssues = loadRepoIssues(options);
+        const items = (repoMatch ? (repoIssues[repoMatch[1]!] ?? []) : [])
+            .filter(
+                (item) =>
+                    (item.state ?? 'OPEN').toUpperCase() === 'OPEN' &&
+                    words.every((w) => (item.title ?? '').toLowerCase().includes(w)),
+            )
+            .map((item) => ({
+                number: item.number,
+                title: item.title ?? '',
+                html_url: item.url,
+            }));
+
+        return jsonResponse({ items });
+    }
+
     const issuesListMatch = /^\/repos\/([^/]+\/[^/]+)\/issues$/.exec(pathname);
 
-    if (
-        issuesListMatch &&
-        parsedUrl.searchParams.get('state') === 'open' &&
-        parsedUrl.searchParams.get('per_page') === '1'
-    ) {
+    if (issuesListMatch && parsedUrl.searchParams.get('state') === 'open') {
+        const perPage = Number(parsedUrl.searchParams.get('per_page') ?? 30);
+        const page = Number(parsedUrl.searchParams.get('page') ?? 1);
         const repoIssues = loadRepoIssues(options);
-        const openIssues = (repoIssues[issuesListMatch[1]!] ?? []).filter(
-            (item) => (item.state ?? 'OPEN').toUpperCase() === 'OPEN',
-        );
+        const openIssues = (repoIssues[issuesListMatch[1]!] ?? [])
+            .filter((item) => (item.state ?? 'OPEN').toUpperCase() === 'OPEN')
+            .map((item) => ({
+                number: item.number,
+                title: item.title ?? '',
+                html_url: item.url,
+                state: 'open',
+            }));
 
-        return jsonResponse(openIssues.slice(0, 1));
+        return jsonResponse(openIssues.slice((page - 1) * perPage, page * perPage));
+    }
+
+    const pullsListMatch = /^\/repos\/([^/]+\/[^/]+)\/pulls$/.exec(pathname);
+
+    if (pullsListMatch && parsedUrl.searchParams.get('state') === 'open' && parsedUrl.searchParams.has('head')) {
+        const head = parsedUrl.searchParams.get('head') ?? '';
+        const colon = head.indexOf(':');
+        const branch = colon >= 0 ? head.slice(colon + 1) : head;
+        const url = options.branches?.[branch];
+
+        return jsonResponse(url ? [{ head: { ref: branch }, html_url: url }] : []);
     }
 
     const pullMatch = /^\/repos\/([^/]+\/[^/]+)\/pulls\/(\d+)$/.exec(pathname);

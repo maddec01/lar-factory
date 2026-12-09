@@ -21,7 +21,7 @@ const CHANGES_PAGE = 30;
 export function repoIssues(
     repo: string,
     run?: (args: string[]) => Promise<string>,
-    httpClient?: Pick<GitHubHttpClient, 'getIfChanged'>,
+    httpClient?: Pick<GitHubHttpClient, 'get' | 'getIfChanged' | 'graphql' | 'patch'>,
 ): ItemSource {
     // Whether a read succeeded, after which a read searches the closed issues only when their one page might miss some.
     let readOnce = false;
@@ -76,14 +76,15 @@ export function repoIssues(
         async searchTickets(_repo, query) {
             const number = ticketNumberOf(query);
 
-            if (number === null) return findIssues(repo, query, TICKET_MATCHES, run);
+            if (number === null) return findIssues(repo, query, TICKET_MATCHES, run, httpClient);
 
-            const issue = await readIssue(repo, number, run);
+            const issue = await readIssue(repo, number, run, httpClient);
 
             return issue ? [{ number: issue.number, title: issue.title, url: issue.url }] : [];
         },
-        readTicket: (_repo, number) => readIssue(repo, number, run),
-        observeTicket: (_repo, number) => observeIssue(repo, number, run),
-        abandon: (item) => abandonIssue(item, run),
+        readTicket: (_repo, number) => readIssue(repo, number, run, httpClient),
+        observeTicket: (_repo, number) =>
+            observeIssue(repo, number, run, httpClient ? { client: httpClient } : undefined),
+        abandon: (item) => abandonIssue(item, httpClient),
     };
 }

@@ -196,6 +196,15 @@ async function handleGraphql(stateFile: string, init: RequestInit | undefined): 
         });
     }
 
+    if (query.includes('repository(owner:') && query.includes('pullRequests(states: [OPEN], headRefName:')) {
+        const branch = typeof variables.branch === 'string' ? variables.branch : '';
+        const url = options.branches?.[branch];
+
+        return jsonResponse({
+            data: { repository: { pullRequests: { nodes: url ? [{ headRefName: branch, url }] : [] } } },
+        });
+    }
+
     if (query.includes('repository(owner:') && query.includes('pullRequest(number:') && query.includes('state')) {
         const owner = typeof variables.owner === 'string' ? variables.owner : '';
         const name = typeof variables.name === 'string' ? variables.name : '';

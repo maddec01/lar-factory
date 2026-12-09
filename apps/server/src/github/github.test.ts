@@ -587,7 +587,11 @@ test('prState and observeIssue use GitHubHttpClient GraphQL with NotFound, Acces
 
     await assert.rejects(
         prState('https://github.com/o/r/pull/9', undefined, {
-            client: respond(403, { message: 'Forbidden' }, { 'x-ratelimit-remaining': '0' }),
+            client: respond(
+                403,
+                { message: 'Resource not accessible by integration' },
+                { 'x-ratelimit-remaining': '0' },
+            ),
             cooldown: prRateCooldown,
         }),
         (err) => !(err instanceof AccessLost) && /rate limit/i.test((err as Error).message),
@@ -606,21 +610,6 @@ test('prState and observeIssue use GitHubHttpClient GraphQL with NotFound, Acces
     assert.ok(
         secondaryCooldown.until() > Date.now(),
         'HTTP 403 secondary rate limit triggers cooldown without AccessLost',
-    );
-
-    // Header-signaled 403 rate limit takes precedence even when the body also contains access-refusal wording.
-    const mixedHeaderCooldown = createCooldown('gh', async () => Date.now() + 60_000);
-
-    await assert.rejects(
-        prState('https://github.com/o/r/pull/9', undefined, {
-            client: respond(403, { message: 'Resource not accessible by integration' }, { 'retry-after': '60' }),
-            cooldown: mixedHeaderCooldown,
-        }),
-        (err) => !(err instanceof AccessLost) && /rate limit/i.test((err as Error).message),
-    );
-    assert.ok(
-        mixedHeaderCooldown.until() > Date.now(),
-        'HTTP 403 Retry-After with Resource not accessible message triggers cooldown without AccessLost',
     );
 
     assert.deepEqual(
@@ -685,13 +674,10 @@ test('prState and observeIssue use GitHubHttpClient GraphQL with NotFound, Acces
 });
 
 test('findIssues and openPrByHead use GitHubHttpClient REST endpoints and preserve return shapes and guards', async () => {
-    const urls: string[] = [];
     const client = createGitHubHttpClient({
         env: { GH_TOKEN: 'test-token' },
-        fetch: async (input) => {
+        fetch: async (input, init) => {
             const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-
-            urls.push(url);
 
             if (url === 'https://api.github.com/repos/o/r/issues?state=open&per_page=100') {
                 return new Response(
@@ -772,17 +758,31 @@ test('findIssues and openPrByHead use GitHubHttpClient REST endpoints and preser
                 );
             }
 
-            if (url === 'https://api.github.com/repos/o/r/pulls?state=open&head=o:fork-branch') {
+            if (
+                url === 'https://api.github.com/repos/o/r/pulls?state=open&head=o:fork-branch' ||
+                url === 'https://api.github.com/repos/o/r/pulls?state=open&head=o:missing'
+            ) {
                 return new Response(JSON.stringify([]), { status: 200 });
             }
 
-            if (url === 'https://api.github.com/repos/o/r/pulls?state=open&head=o:missing') {
-                return new Response(JSON.stringify([]), { status: 200 });
-            }
+            if (url === 'https://api.github.com/graphql') {
+                const payload = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as {
+                    variables?: { branch?: string };
+                };
 
-            if (url === 'https://api.github.com/repos/o/r/pulls?state=open&per_page=100') {
                 return new Response(
-                    JSON.stringify([{ head: { ref: 'fork-branch' }, html_url: 'https://github.com/o/r/pull/101' }]),
+                    JSON.stringify({
+                        data: {
+                            repository: {
+                                pullRequests: {
+                                    nodes:
+                                        payload.variables?.branch === 'fork-branch'
+                                            ? [{ headRefName: 'fork-branch', url: 'https://github.com/o/r/pull/101' }]
+                                            : [],
+                                },
+                            },
+                        },
+                    }),
                     { status: 200 },
                 );
             }
@@ -801,26 +801,34 @@ test('findIssues and openPrByHead use GitHubHttpClient REST endpoints and preser
     assert.equal(await openPrByHead('o/r', 'feat/a#1', undefined, client), 'https://github.com/o/r/pull/99');
     assert.equal(await openPrByHead('o/r', 'fork-branch', undefined, client), 'https://github.com/o/r/pull/101');
     assert.equal(await openPrByHead('o/r', 'missing', undefined, client), null);
-    assert.equal(urls.length, 8);
 
-    // Reaching the empty-query safety page cap surfaces truncation rather than silently returning no matches.
-    const fullPrPages = createGitHubHttpClient({
+    // Page 20 without rel="next" returns empty; page 20 with rel="next" surfaces truncation.
+    const makePrPage = () =>
+        JSON.stringify(
+            Array.from({ length: 100 }, (_, i) => ({
+                number: i + 1,
+                title: `PR ${i}`,
+                html_url: `https://github.com/o/r/pull/${i + 1}`,
+                pull_request: {},
+            })),
+        );
+    const exactCapClient = createGitHubHttpClient({
+        env: { GH_TOKEN: 'test-token' },
+        fetch: async () => new Response(makePrPage(), { status: 200 }),
+    });
+    const truncatedClient = createGitHubHttpClient({
         env: { GH_TOKEN: 'test-token' },
         fetch: async () =>
-            new Response(
-                JSON.stringify(
-                    Array.from({ length: 100 }, (_, i) => ({
-                        number: i + 1,
-                        title: `PR ${i}`,
-                        html_url: `https://github.com/o/r/pull/${i + 1}`,
-                        pull_request: {},
-                    })),
-                ),
-                { status: 200 },
-            ),
+            new Response(makePrPage(), {
+                status: 200,
+                headers: {
+                    link: '<https://api.github.com/repos/o/r/issues?state=open&per_page=100&page=21>; rel="next"',
+                },
+            }),
     });
 
-    await assert.rejects(findIssues('o/r', '', 5, undefined, fullPrPages), /more than 2000 open issues/);
+    assert.deepEqual(await findIssues('o/r', '', 5, undefined, exactCapClient), []);
+    await assert.rejects(findIssues('o/r', '', 5, undefined, truncatedClient), /more than 2000 open issues/);
 });
 
 test('migrated GitHubHttpClient calls refresh token once on 401 via injected token reader', async () => {

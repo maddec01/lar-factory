@@ -1076,9 +1076,11 @@ const OBSERVE_ISSUE_QUERY = `query($owner: String!, $name: String!, $number: Int
 function refusalOf(err: unknown): unknown {
     const text = message(err);
 
-    if (/HTTP 401\b|Resource not accessible|SAML enforcement/i.test(text)) return new AccessLost(text);
+    if (/HTTP 401\b/i.test(text)) return new AccessLost(text);
 
-    if (/HTTP 403\b/i.test(text) && !RATE_LIMIT_TEXT.test(text)) return new AccessLost(text);
+    if (RATE_LIMIT_TEXT.test(text)) return err;
+
+    if (/HTTP 403\b|Resource not accessible|SAML enforcement/i.test(text)) return new AccessLost(text);
 
     if (/Could not resolve to a PullRequest/i.test(text)) return new NotFound(text);
 
@@ -1191,40 +1193,59 @@ export async function findIssues(
     const http = client ?? boardGitHubHttpClient;
 
     if (words) {
-        const perPage = Math.min(SEARCH_PAGE_SIZE, limit);
         const searchQuery = `repo:${repo} is:issue is:open ${words}`;
         const result = await http.get<{
-            items: { number: number; title: string; html_url?: string; url?: string }[];
-        }>(`search/issues?q=${encodeURIComponent(searchQuery)}&per_page=${perPage}`);
+            items: {
+                number: number;
+                title: string;
+                html_url?: string;
+                url?: string;
+                state?: string;
+                repository_url?: string;
+                pull_request?: unknown;
+            }[];
+        }>(`search/issues?q=${encodeURIComponent(searchQuery)}&per_page=${SEARCH_PAGE_SIZE}`);
+        const expectedRepoUrl = `https://api.github.com/repos/${repo.toLowerCase()}`;
+        const expectedHtmlPrefix = `https://github.com/${repo.toLowerCase()}/issues/`;
 
-        return result.items.slice(0, limit).map(({ number, title, html_url, url }) => ({
-            number,
-            title,
-            url: html_url ?? url ?? '',
-        }));
+        return result.items
+            .filter((item) => {
+                if ('pull_request' in item && item.pull_request !== undefined) return false;
+
+                if (item.state?.toLowerCase() !== 'open') return false;
+
+                return item.repository_url
+                    ? item.repository_url.toLowerCase() === expectedRepoUrl
+                    : (item.html_url ?? '').toLowerCase().startsWith(expectedHtmlPrefix);
+            })
+            .slice(0, limit)
+            .map(({ number, title, html_url, url }) => ({
+                number,
+                title,
+                url: html_url ?? url ?? '',
+            }));
     }
 
-    const perPage = Math.min(PAGE_SIZE, limit);
     const matches: TicketMatch[] = [];
 
-    for (let page = 1; page <= MAX_PAGES && matches.length < limit; page++) {
+    for (let page = 1; page <= MAX_PAGES; page++) {
         const pageParam = page > 1 ? `&page=${page}` : '';
         const items = await http.get<
             { number: number; title: string; html_url?: string; url?: string; pull_request?: unknown }[]
-        >(`repos/${repo}/issues?state=open&per_page=${perPage}${pageParam}`);
+        >(`repos/${repo}/issues?state=open&per_page=${PAGE_SIZE}${pageParam}`);
 
         for (const item of items) {
             if ('pull_request' in item && item.pull_request !== undefined) continue;
 
             matches.push({ number: item.number, title: item.title, url: item.html_url ?? item.url ?? '' });
 
-            if (matches.length >= limit) break;
+            if (matches.length >= limit) return matches;
         }
 
-        if (items.length < perPage) break;
+        if (items.length < PAGE_SIZE) return matches;
     }
 
-    return matches;
+    throw new Error(`${repo} has more than ${PAGE_SIZE * MAX_PAGES} open issues and PRs to list; narrow your search.`);
 }
 
 /** An open issue's title, body and kind; null when `repo` has no issue `number` or it is closed. */
@@ -1344,13 +1365,27 @@ export async function openPrByHead(
     }
 
     const [owner] = repo.split('/');
+    const http = client ?? boardGitHubHttpClient;
     const path = `repos/${repo}/pulls?state=open&head=${encodeURIComponent(owner!)}:${encodeURIComponent(branch)}`;
-    const prs = await (client ?? boardGitHubHttpClient).get<
-        { head?: { ref?: string }; html_url?: string; url?: string }[]
-    >(path);
+    const prs = await http.get<{ head?: { ref?: string }; html_url?: string; url?: string }[]>(path);
     const match = prs.find((pr) => pr.head?.ref === branch);
 
-    return match ? (match.html_url ?? match.url ?? null) : null;
+    if (match) return match.html_url ?? match.url ?? null;
+
+    // Owner-qualified head lookups miss open PRs from forks; fall back to open PRs on the repo before concluding none exist.
+    for (let page = 1; page <= MAX_PAGES; page++) {
+        const pageParam = page > 1 ? `&page=${page}` : '';
+        const pagePrs = await http.get<{ head?: { ref?: string }; html_url?: string; url?: string }[]>(
+            `repos/${repo}/pulls?state=open&per_page=${PAGE_SIZE}${pageParam}`,
+        );
+        const forkMatch = pagePrs.find((pr) => pr.head?.ref === branch);
+
+        if (forkMatch) return forkMatch.html_url ?? forkMatch.url ?? null;
+
+        if (pagePrs.length < PAGE_SIZE) return null;
+    }
+
+    return null;
 }
 
 /** Caller verifies ownership, default branch, live work, open PRs and write access before deletion. */

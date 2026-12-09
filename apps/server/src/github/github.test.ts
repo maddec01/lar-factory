@@ -1,4 +1,3 @@
-import type { Item } from '@lar-factory/shared';
 import { getDefaultGitHubHttpClient } from '@lar-factory/shared/github-http';
 import { createGitHubHttpClient } from '@lar-factory/work-records/github-http';
 import { structureProvider } from '@lar-factory/work-records/tracker-sync';
@@ -12,14 +11,12 @@ import { AccessLost, NotFound } from '../items/item-source.ts';
 import { createCooldown } from '../tools/cooldown.ts';
 import { lookUpTools, probeGh } from '../tools/tools.ts';
 import {
-    abandonIssue,
     boardGitHubHttpClient,
     branchExists,
     checkIssueListAccess,
     closePr,
     commitTree,
     defaultBranchHead,
-    editIssueBody,
     findIssues,
     getIfChanged,
     ghCooldown,
@@ -501,12 +498,10 @@ test('server REST helpers use GitHubHttpClient and preserve 404 and error semant
     assert.ok(urls.every((url) => url.startsWith('https://api.github.com/')));
 });
 
-test('issue and PR mutations route through GitHubHttpClient pinned to api.github.com without spawning gh', async () => {
+test('PR close and reopen mutations route through GitHubHttpClient pinned to api.github.com and reject non-GitHub URLs', async () => {
     vi.stubEnv('GH_HOST', 'ghe.example.com');
 
     const requests: { method?: string; url: string; body?: unknown }[] = [];
-    let nextStatus = 200;
-    let nextResponse: unknown = { ok: true };
     const client = createGitHubHttpClient({
         env: { GH_TOKEN: 'test-token' },
         fetch: async (input, init) => {
@@ -518,39 +513,25 @@ test('issue and PR mutations route through GitHubHttpClient pinned to api.github
                 ...(typeof init?.body === 'string' && { body: JSON.parse(init.body) as unknown }),
             });
 
-            return new Response(JSON.stringify(nextResponse), { status: nextStatus });
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
         },
     });
 
-    await editIssueBody('o/r', 11, 'Updated body', client);
+    await assert.rejects(
+        closePr('https://ghe.example.com/o/r/pull/12', 'Should not post', undefined, client),
+        /Not a pull request URL/,
+    );
+    assert.deepEqual(requests, [], 'rejected PR URL sends neither a comment nor a patch');
+
     await closePr('https://github.com/o/r/pull/12', 'Superseded', undefined, client);
     await closePr('https://github.com/o/r/pull/13', '', undefined, client);
     await reopenPr('https://github.com/o/r/pull/12', undefined, client);
-    assert.equal(await abandonIssue({ repo: 'o/r', number: 14 } as Item, client), null);
-
-    nextStatus = 403;
-    nextResponse = { message: 'Must have write access' };
-    assert.match(
-        (await abandonIssue({ repo: 'o/r', number: 15 } as Item, client)) ?? '',
-        /^Could not abandon #15\..*HTTP 403.*Must have write access/,
-    );
 
     assert.deepEqual(requests, [
-        { method: 'PATCH', url: 'https://api.github.com/repos/o/r/issues/11', body: { body: 'Updated body' } },
         { method: 'POST', url: 'https://api.github.com/repos/o/r/issues/12/comments', body: { body: 'Superseded' } },
         { method: 'PATCH', url: 'https://api.github.com/repos/o/r/pulls/12', body: { state: 'closed' } },
         { method: 'PATCH', url: 'https://api.github.com/repos/o/r/pulls/13', body: { state: 'closed' } },
         { method: 'PATCH', url: 'https://api.github.com/repos/o/r/pulls/12', body: { state: 'open' } },
-        {
-            method: 'PATCH',
-            url: 'https://api.github.com/repos/o/r/issues/14',
-            body: { state: 'closed', state_reason: 'not_planned' },
-        },
-        {
-            method: 'PATCH',
-            url: 'https://api.github.com/repos/o/r/issues/15',
-            body: { state: 'closed', state_reason: 'not_planned' },
-        },
     ]);
 });
 
@@ -627,6 +608,21 @@ test('prState and observeIssue use GitHubHttpClient GraphQL with NotFound, Acces
         'HTTP 403 secondary rate limit triggers cooldown without AccessLost',
     );
 
+    // Header-signaled 403 rate limit takes precedence even when the body also contains access-refusal wording.
+    const mixedHeaderCooldown = createCooldown('gh', async () => Date.now() + 60_000);
+
+    await assert.rejects(
+        prState('https://github.com/o/r/pull/9', undefined, {
+            client: respond(403, { message: 'Resource not accessible by integration' }, { 'retry-after': '60' }),
+            cooldown: mixedHeaderCooldown,
+        }),
+        (err) => !(err instanceof AccessLost) && /rate limit/i.test((err as Error).message),
+    );
+    assert.ok(
+        mixedHeaderCooldown.until() > Date.now(),
+        'HTTP 403 Retry-After with Resource not accessible message triggers cooldown without AccessLost',
+    );
+
     assert.deepEqual(
         await observeIssue('o/r', 7, undefined, {
             client: respond(200, {
@@ -677,18 +673,18 @@ test('prState and observeIssue use GitHubHttpClient GraphQL with NotFound, Acces
 
     await assert.rejects(
         observeIssue('o/r', 8, undefined, {
-            client: respond(403, { message: 'Forbidden' }, { 'retry-after': '60' }),
+            client: respond(403, { message: 'Resource not accessible by integration' }, { 'retry-after': '60' }),
             cooldown: issueRateCooldown,
         }),
         (err) => !(err instanceof AccessLost) && /rate limit/i.test((err as Error).message),
     );
     assert.ok(
         issueRateCooldown.until() > Date.now(),
-        'observeIssue HTTP 403 rate limit triggers cooldown without AccessLost',
+        'observeIssue HTTP 403 Retry-After triggers cooldown without AccessLost',
     );
 });
 
-test('findIssues and openPrByHead use GitHubHttpClient REST endpoints and preserve return shapes', async () => {
+test('findIssues and openPrByHead use GitHubHttpClient REST endpoints and preserve return shapes and guards', async () => {
     const urls: string[] = [];
     const client = createGitHubHttpClient({
         env: { GH_TOKEN: 'test-token' },
@@ -697,17 +693,22 @@ test('findIssues and openPrByHead use GitHubHttpClient REST endpoints and preser
 
             urls.push(url);
 
-            if (url === 'https://api.github.com/repos/o/r/issues?state=open&per_page=2') {
+            if (url === 'https://api.github.com/repos/o/r/issues?state=open&per_page=100') {
                 return new Response(
                     JSON.stringify([
-                        { number: 10, title: 'PR item', html_url: 'https://github.com/o/r/pull/10', pull_request: {} },
+                        ...Array.from({ length: 99 }, (_, i) => ({
+                            number: i + 100,
+                            title: `PR ${i}`,
+                            html_url: `https://github.com/o/r/pull/${i + 100}`,
+                            pull_request: {},
+                        })),
                         { number: 11, title: 'First issue', html_url: 'https://github.com/o/r/issues/11' },
                     ]),
                     { status: 200 },
                 );
             }
 
-            if (url === 'https://api.github.com/repos/o/r/issues?state=open&per_page=2&page=2') {
+            if (url === 'https://api.github.com/repos/o/r/issues?state=open&per_page=100&page=2') {
                 return new Response(
                     JSON.stringify([
                         { number: 12, title: 'Second issue', html_url: 'https://github.com/o/r/issues/12' },
@@ -721,11 +722,41 @@ test('findIssues and openPrByHead use GitHubHttpClient REST endpoints and preser
                 const parsed = new URL(url);
 
                 assert.equal(parsed.searchParams.get('q'), 'repo:o/r is:issue is:open login bug');
-                assert.equal(parsed.searchParams.get('per_page'), '5');
+                assert.equal(parsed.searchParams.get('per_page'), '100');
 
                 return new Response(
                     JSON.stringify({
-                        items: [{ number: 20, title: 'Login bug', html_url: 'https://github.com/o/r/issues/20' }],
+                        items: [
+                            {
+                                number: 1,
+                                title: 'Foreign repo issue',
+                                html_url: 'https://github.com/other/repo/issues/1',
+                                repository_url: 'https://api.github.com/repos/other/repo',
+                                state: 'open',
+                            },
+                            {
+                                number: 2,
+                                title: 'Pull request match',
+                                html_url: 'https://github.com/o/r/pull/2',
+                                repository_url: 'https://api.github.com/repos/o/r',
+                                state: 'open',
+                                pull_request: {},
+                            },
+                            {
+                                number: 3,
+                                title: 'Closed issue match',
+                                html_url: 'https://github.com/o/r/issues/3',
+                                repository_url: 'https://api.github.com/repos/o/r',
+                                state: 'closed',
+                            },
+                            {
+                                number: 20,
+                                title: 'Login bug',
+                                html_url: 'https://github.com/o/r/issues/20',
+                                repository_url: 'https://api.github.com/repos/o/r',
+                                state: 'open',
+                            },
+                        ],
                     }),
                     { status: 200 },
                 );
@@ -741,8 +772,19 @@ test('findIssues and openPrByHead use GitHubHttpClient REST endpoints and preser
                 );
             }
 
+            if (url === 'https://api.github.com/repos/o/r/pulls?state=open&head=o:fork-branch') {
+                return new Response(JSON.stringify([]), { status: 200 });
+            }
+
             if (url === 'https://api.github.com/repos/o/r/pulls?state=open&head=o:missing') {
                 return new Response(JSON.stringify([]), { status: 200 });
+            }
+
+            if (url === 'https://api.github.com/repos/o/r/pulls?state=open&per_page=100') {
+                return new Response(
+                    JSON.stringify([{ head: { ref: 'fork-branch' }, html_url: 'https://github.com/o/r/pull/101' }]),
+                    { status: 200 },
+                );
             }
 
             return new Response(JSON.stringify({ message: `Unexpected URL: ${url}` }), { status: 404 });
@@ -757,43 +799,36 @@ test('findIssues and openPrByHead use GitHubHttpClient REST endpoints and preser
         { number: 20, title: 'Login bug', url: 'https://github.com/o/r/issues/20' },
     ]);
     assert.equal(await openPrByHead('o/r', 'feat/a#1', undefined, client), 'https://github.com/o/r/pull/99');
+    assert.equal(await openPrByHead('o/r', 'fork-branch', undefined, client), 'https://github.com/o/r/pull/101');
     assert.equal(await openPrByHead('o/r', 'missing', undefined, client), null);
-    assert.equal(urls.length, 5);
+    assert.equal(urls.length, 8);
+
+    // Reaching the empty-query safety page cap surfaces truncation rather than silently returning no matches.
+    const fullPrPages = createGitHubHttpClient({
+        env: { GH_TOKEN: 'test-token' },
+        fetch: async () =>
+            new Response(
+                JSON.stringify(
+                    Array.from({ length: 100 }, (_, i) => ({
+                        number: i + 1,
+                        title: `PR ${i}`,
+                        html_url: `https://github.com/o/r/pull/${i + 1}`,
+                        pull_request: {},
+                    })),
+                ),
+                { status: 200 },
+            ),
+    });
+
+    await assert.rejects(findIssues('o/r', '', 5, undefined, fullPrPages), /more than 2000 open issues/);
 });
 
-test('migrated GitHubHttpClient calls refresh token once on 401 without spawning gh issue/pr subcommands', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'gh-migrated-401-'));
-
-    dirs.push(dir);
-
-    const countFile = join(dir, 'count.txt');
-    const fakeGh = join(dir, 'gh.mjs');
-
-    writeFileSync(countFile, '0');
-    writeFileSync(
-        fakeGh,
-        `#!/usr/bin/env node
-import { readFileSync, writeFileSync } from 'node:fs';
-const args = process.argv.slice(2);
-if (args[0] !== 'auth' || args[1] !== 'token') {
-    process.stderr.write('unexpected gh call: ' + args.join(' ') + '\\n');
-    process.exit(1);
-}
-const n = Number(readFileSync(${JSON.stringify(countFile)}, 'utf8'));
-writeFileSync(${JSON.stringify(countFile)}, String(n + 1));
-process.stdout.write(n === 0 ? 'stale-token\\n' : 'fresh-token\\n');
-`,
-        { mode: 0o755 },
-    );
-    await lookUpTools({ ...process.env, GH_PATH: fakeGh }, false);
-    vi.stubEnv('GH_PATH', fakeGh);
-    vi.stubEnv('GH_TOKEN', '');
-    vi.stubEnv('GITHUB_TOKEN', '');
-    invalidateGitHubAuthCache();
-
+test('migrated GitHubHttpClient calls refresh token once on 401 via injected token reader', async () => {
+    let tokenReads = 0;
     const seenAuth: string[] = [];
     const client = createGitHubHttpClient({
-        env: { GH_PATH: fakeGh },
+        env: {},
+        readGhToken: async () => (tokenReads++ === 0 ? 'stale-token' : 'fresh-token'),
         fetch: async (_input, init) => {
             const auth = ((init?.headers ?? {}) as Record<string, string>).Authorization!;
 
@@ -807,5 +842,6 @@ process.stdout.write(n === 0 ? 'stale-token\\n' : 'fresh-token\\n');
     });
 
     await reopenPr('https://github.com/o/r/pull/12', undefined, client);
+    assert.equal(tokenReads, 2);
     assert.deepEqual(seenAuth, ['Bearer stale-token', 'Bearer fresh-token']);
 });

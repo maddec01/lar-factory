@@ -546,6 +546,8 @@ globalThis.fetch = async (input, init) => {
                 number: item.number,
                 title: item.title ?? '',
                 html_url: item.url,
+                state: 'open',
+                repository_url: `https://api.github.com/repos/${repoMatch![1]!}`,
             }));
 
         return jsonResponse({ items });
@@ -571,13 +573,21 @@ globalThis.fetch = async (input, init) => {
 
     const pullsListMatch = /^\/repos\/([^/]+\/[^/]+)\/pulls$/.exec(pathname);
 
-    if (pullsListMatch && parsedUrl.searchParams.get('state') === 'open' && parsedUrl.searchParams.has('head')) {
-        const head = parsedUrl.searchParams.get('head') ?? '';
-        const colon = head.indexOf(':');
-        const branch = colon >= 0 ? head.slice(colon + 1) : head;
-        const url = options.branches?.[branch];
+    if (pullsListMatch && parsedUrl.searchParams.get('state') === 'open') {
+        if (parsedUrl.searchParams.has('head')) {
+            const head = parsedUrl.searchParams.get('head') ?? '';
+            const colon = head.indexOf(':');
+            const branch = colon >= 0 ? head.slice(colon + 1) : head;
+            const url = options.branches?.[branch];
 
-        return jsonResponse(url ? [{ head: { ref: branch }, html_url: url }] : []);
+            return jsonResponse(url ? [{ head: { ref: branch }, html_url: url }] : []);
+        }
+
+        const openPrs = Object.entries(options.branches ?? {})
+            .filter(([, url]) => Boolean(url))
+            .map(([branch, url]) => ({ head: { ref: branch }, html_url: url }));
+
+        return jsonResponse(openPrs);
     }
 
     const pullMatch = /^\/repos\/([^/]+\/[^/]+)\/pulls\/(\d+)$/.exec(pathname);

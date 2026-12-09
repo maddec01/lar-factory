@@ -148,7 +148,7 @@ test('merge pre-reads, paginated branch rules, and mergePullRequest use the in-p
                 variables?: Record<string, unknown>;
             };
 
-            if (rateLimitNext) {
+            if (rateLimitNext && payload.query.includes('mergePullRequest')) {
                 return new Response(
                     JSON.stringify({
                         data: null,
